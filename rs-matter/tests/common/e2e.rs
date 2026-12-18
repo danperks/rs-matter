@@ -17,28 +17,28 @@
 
 use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use core::num::NonZeroU8;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use embassy_futures::select::{select3, select4};
 
 use embassy_sync::zerocopy_channel::{Channel, Receiver, Sender};
 
 use rs_matter::acl::{AclEntry, AuthMode};
 use rs_matter::crypto::{test_only_crypto, Crypto};
 use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
+use rs_matter::dm::clusters::net_comm::DummyNetworks;
 use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::dm::{DataModel, Privilege};
 use rs_matter::error::Error;
 use rs_matter::im::{InteractionModel, InteractionModelState};
 use rs_matter::persist::{DummyKvBlobStore, KvBlobStore};
 use rs_matter::respond::{ExchangeHandler, Responder};
-use rs_matter::sc::ExchangeInitiator as _;
 use rs_matter::transport::exchange::Exchange;
+use rs_matter::transport::exchange::MatterBuffers;
 use rs_matter::transport::network::{
     Address, NetworkReceive, NetworkSend, NoNetwork, MAX_RX_PACKET_SIZE, MAX_TX_PACKET_SIZE,
 };
 use rs_matter::transport::session::{NocCatIds, ReservedSession, SessionMode};
-use rs_matter::transport::MatterBuffers;
-use rs_matter::utils::futures::{select3, select4, Coalesce};
-use rs_matter::utils::storage::Vec;
+use rs_matter::utils::select::Coalesce;
 use rs_matter::utils::sync::blocking::raw::MatterRawMutex;
 use rs_matter::{Matter, MATTER_PORT};
 
@@ -51,23 +51,9 @@ pub const TEST_PEER_ID: u64 = 445566;
 const TEST_PEER_ADDR: Address =
     Address::Udp(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)));
 
-const TEST_PEER_TCP_ADDR: Address =
-    Address::Tcp(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)));
-
 /// Create a new runner with default category IDs.
 pub fn new_default_runner() -> E2eRunner<impl Crypto> {
     new_runner(NocCatIds::default())
-}
-
-/// Create a new runner with default category IDs, whose session runs over TCP
-/// and so carries large messages.
-// The `common` module is shared by several test binaries; this helper is
-// used only by `data_model_tests`.
-#[allow(unused)]
-pub fn new_default_tcp_runner() -> E2eRunner<impl Crypto> {
-    let mut runner = new_default_runner();
-    runner.peer_addr = TEST_PEER_TCP_ADDR;
-    runner
 }
 
 /// Create a new runner with the given category IDs.
@@ -76,7 +62,7 @@ pub fn new_runner(cat_ids: NocCatIds) -> E2eRunner<impl Crypto> {
 }
 
 /// Create a new runner with default category IDs whose device-under-test
-/// serves the given `BasicInfoConfig` instead of `E2E_DEV_DET`.
+/// serves the given `BasicInfoConfig` instead of `TEST_DEV_DET`.
 ///
 /// For tests exercising configuration-derived behavior (e.g. the
 /// `BasicInfoConfig` factory defaults for `Location` / `DeviceLocation`).
@@ -92,12 +78,6 @@ pub fn new_default_runner_with_dev_det(
 // Set large enough that we can store more events than fit in an ethernet frame, so we can test "long reads"
 pub const E2E_EVENTS_BUF_SIZE: usize = 1024 * 4;
 
-/// `TEST_DEV_DET`, taking batched invokes, which the tests exercise.
-const E2E_DEV_DET: BasicInfoConfig<'static> = BasicInfoConfig {
-    max_paths_per_invoke: 5,
-    ..TEST_DEV_DET
-};
-
 /// A test runner for end-to-end tests.
 ///
 /// The runner works by instantiating two `Matter` instances, one for the local node and one for the
@@ -112,17 +92,13 @@ pub struct E2eRunner<C> {
     matter_client: Matter<'static>,
     crypto: C,
     buffers: MatterBuffers,
-    pub state: InteractionModelState<3, E2E_EVENTS_BUF_SIZE>,
+    pub state: InteractionModelState<DummyNetworks, 3, E2E_EVENTS_BUF_SIZE>,
     cat_ids: NocCatIds,
-    /// The address of the session between the two instances.
-    peer_addr: Address,
-    /// While set, every packet the remote (tested) instance sends is lost.
-    lose_remote_tx: AtomicBool,
-    /// How many packets of the remote (tested) instance were lost that way.
-    lost_remote_tx: AtomicUsize,
 }
 
 impl<C: Crypto> E2eRunner<C> {
+    const ADDR: Address = TEST_PEER_ADDR;
+
     /// The ID of the local Matter instance
     pub const PEER_ID: u64 = TEST_PEER_ID;
 
@@ -131,11 +107,11 @@ impl<C: Crypto> E2eRunner<C> {
 
     /// Create a new runner with the given category IDs.
     pub fn new(crypto: C, cat_ids: NocCatIds) -> E2eRunner<C> {
-        Self::new_with_dev_det(crypto, cat_ids, &E2E_DEV_DET)
+        Self::new_with_dev_det(crypto, cat_ids, &TEST_DEV_DET)
     }
 
     /// Like [`Self::new`], but the device-under-test `Matter` instance
-    /// serves the given `BasicInfoConfig` instead of `E2E_DEV_DET`.
+    /// serves the given `BasicInfoConfig` instead of `TEST_DEV_DET`.
     pub fn new_with_dev_det(
         crypto: C,
         cat_ids: NocCatIds,
@@ -146,27 +122,20 @@ impl<C: Crypto> E2eRunner<C> {
             matter_client: Self::new_matter(&TEST_DEV_DET),
             crypto,
             buffers: MatterBuffers::new(),
-            state: InteractionModelState::new(),
+            state: InteractionModelState::new(DummyNetworks),
             cat_ids,
-            peer_addr: TEST_PEER_ADDR,
-            lose_remote_tx: AtomicBool::new(false),
-            lost_remote_tx: AtomicUsize::new(0),
         }
     }
 
     /// Initialize the local and remote (tested) Matter instances
     /// that the runner owns
     pub fn init(&self) -> Result<(), Error> {
-        self.lose_remote_tx.store(false, Ordering::Relaxed);
-        self.lost_remote_tx.store(0, Ordering::Relaxed);
-
         Self::init_matter(
             &self.matter,
             &self.crypto,
             Self::REMOTE_PEER_ID,
             Self::PEER_ID,
             &self.cat_ids,
-            self.peer_addr,
         )?;
 
         Self::init_matter(
@@ -175,31 +144,12 @@ impl<C: Crypto> E2eRunner<C> {
             Self::PEER_ID,
             Self::REMOTE_PEER_ID,
             &self.cat_ids,
-            self.peer_addr,
         )
     }
 
     /// Get the Matter instance for the local node (the test driver).
     pub fn matter_client(&self) -> &Matter<'static> {
         &self.matter_client
-    }
-
-    /// Lose (or stop losing) every packet the remote (tested) instance sends,
-    /// as if the local node had become unreachable.
-    ///
-    /// Not honored by [`run_responder`](Self::run_responder); reset by
-    /// [`init`](Self::init).
-    // The `common` module is shared by several test binaries; this helper is
-    // used only by `im_tests`.
-    #[allow(unused)]
-    pub fn lose_remote_tx(&self, lose: bool) {
-        self.lose_remote_tx.store(lose, Ordering::Relaxed);
-    }
-
-    /// How many packets of the remote (tested) instance were lost so far.
-    #[allow(unused)]
-    pub fn lost_remote_tx(&self) -> usize {
-        self.lost_remote_tx.load(Ordering::Relaxed)
     }
 
     /// Add a default ACL entry to the remote (tested) Matter instance.
@@ -251,39 +201,19 @@ impl<C: Crypto> E2eRunner<C> {
     /// subscription (into a retained `kv`), then run again with a *fresh* state
     /// and `resume = true` over the *same* `kv` to re-hydrate it — the moral
     /// equivalent of the device restarting with its storage intact.
-    pub async fn run_with<H, K, const NS: usize, const NE: usize>(
+    pub async fn run_with<H, S, K, const NS: usize, const NE: usize>(
         &self,
         handler: H,
-        state: &InteractionModelState<NS, NE>,
+        state: &InteractionModelState<S, NS, NE>,
         kv_store: K,
         resume: bool,
     ) -> Result<(), Error>
     where
         H: DataModel,
+        S: rs_matter::dm::clusters::net_comm::Networks,
         K: KvBlobStore,
-    {
-        self.run_with_setup(handler, state, kv_store, resume, || Ok(()))
-            .await
-    }
-
-    /// Like [`run_with`](Self::run_with), with a setup hook after the default
-    /// sessions are initialized and before the transports and data model run.
-    /// This lets recovery tests start without an established peer session.
-    pub async fn run_with_setup<H, K, F, const NS: usize, const NE: usize>(
-        &self,
-        handler: H,
-        state: &InteractionModelState<NS, NE>,
-        kv_store: K,
-        resume: bool,
-        setup: F,
-    ) -> Result<(), Error>
-    where
-        H: DataModel,
-        K: KvBlobStore,
-        F: FnOnce() -> Result<(), Error>,
     {
         self.init()?;
-        setup()?;
 
         // The e2e fixtures assert exact event queues; the boot-time
         // `BasicInformation::StartUp` emission is covered end-to-end by the
@@ -291,8 +221,8 @@ impl<C: Crypto> E2eRunner<C> {
         // deterministic unit expectations here.
         state.suppress_start_up_event();
 
-        let mut buf1 = [Vec::new(); 1];
-        let mut buf2 = [Vec::new(); 1];
+        let mut buf1 = [heapless::Vec::new(); 1];
+        let mut buf2 = [heapless::Vec::new(); 1];
 
         let mut pipe1 = NetworkPipe::<MAX_RX_PACKET_SIZE>::new(&mut buf1);
         let mut pipe2 = NetworkPipe::<MAX_TX_PACKET_SIZE>::new(&mut buf2);
@@ -326,17 +256,13 @@ impl<C: Crypto> E2eRunner<C> {
             matter_client.run(
                 &self.crypto,
                 NetworkSendImpl(send_local),
-                NetworkReceiveImpl(recv_local, self.peer_addr),
+                NetworkReceiveImpl(recv_local),
                 NoNetwork,
             ),
             self.matter.run(
                 &self.crypto,
-                LossyNetworkSend {
-                    send: NetworkSendImpl(send_remote),
-                    lose: &self.lose_remote_tx,
-                    lost: &self.lost_remote_tx,
-                },
-                NetworkReceiveImpl(recv_remote, self.peer_addr),
+                NetworkSendImpl(send_remote),
+                NetworkReceiveImpl(recv_remote),
                 NoNetwork,
             ),
             responder.run::<4>(),
@@ -359,8 +285,8 @@ impl<C: Crypto> E2eRunner<C> {
     {
         self.init()?;
 
-        let mut buf1 = [Vec::new(); 1];
-        let mut buf2 = [Vec::new(); 1];
+        let mut buf1 = [heapless::Vec::new(); 1];
+        let mut buf2 = [heapless::Vec::new(); 1];
 
         let mut pipe1 = NetworkPipe::<MAX_RX_PACKET_SIZE>::new(&mut buf1);
         let mut pipe2 = NetworkPipe::<MAX_TX_PACKET_SIZE>::new(&mut buf2);
@@ -376,13 +302,13 @@ impl<C: Crypto> E2eRunner<C> {
             matter_client.run(
                 &self.crypto,
                 NetworkSendImpl(send_local),
-                NetworkReceiveImpl(recv_local, self.peer_addr),
+                NetworkReceiveImpl(recv_local),
                 NoNetwork,
             ),
             self.matter.run(
                 &self.crypto,
                 NetworkSendImpl(send_remote),
-                NetworkReceiveImpl(recv_remote, self.peer_addr),
+                NetworkReceiveImpl(recv_remote),
                 NoNetwork,
             ),
             responder.run::<4>(),
@@ -410,18 +336,17 @@ impl<C: Crypto> E2eRunner<C> {
         local_nodeid: u64,
         remote_nodeid: u64,
         cat_ids: &NocCatIds,
-        peer_addr: Address,
     ) -> Result<(), Error> {
         matter.reset_transport()?;
 
-        let mut session = ReservedSession::reserve_now(matter.transport(), crypto)?;
+        let mut session = ReservedSession::reserve_now(matter, crypto)?;
 
         session.update(
             local_nodeid,
             remote_nodeid,
             1,
             1,
-            peer_addr,
+            Self::ADDR,
             SessionMode::Case {
                 fab_idx: NonZeroU8::new(1).unwrap(),
                 cat_ids: *cat_ids,
@@ -438,43 +363,24 @@ impl<C: Crypto> E2eRunner<C> {
     }
 }
 
-type NetworkPipe<'a, const N: usize> = Channel<'a, MatterRawMutex, Vec<u8, N>>;
+type NetworkPipe<'a, const N: usize> = Channel<'a, MatterRawMutex, heapless::Vec<u8, N>>;
 
-struct NetworkReceiveImpl<'a, const N: usize>(Receiver<'a, MatterRawMutex, Vec<u8, N>>, Address);
+struct NetworkReceiveImpl<'a, const N: usize>(Receiver<'a, MatterRawMutex, heapless::Vec<u8, N>>);
 
 impl<const N: usize> NetworkSend for NetworkSendImpl<'_, N> {
     async fn send_to(&mut self, data: &[u8], _addr: Address) -> Result<(), Error> {
-        let mut slot = self.0.send().await;
+        let vec = self.0.send().await;
 
-        slot.clear();
-        slot.extend_from_slice(data).unwrap();
+        vec.clear();
+        vec.extend_from_slice(data).unwrap();
 
-        slot.send_done();
+        self.0.send_done();
 
         Ok(())
     }
 }
 
-struct NetworkSendImpl<'a, const N: usize>(Sender<'a, MatterRawMutex, Vec<u8, N>>);
-
-/// A [`NetworkSend`] that drops (and counts) every packet while `lose` is set.
-struct LossyNetworkSend<'a, S> {
-    send: S,
-    lose: &'a AtomicBool,
-    lost: &'a AtomicUsize,
-}
-
-impl<S: NetworkSend> NetworkSend for LossyNetworkSend<'_, S> {
-    async fn send_to(&mut self, data: &[u8], addr: Address) -> Result<(), Error> {
-        if self.lose.load(Ordering::Relaxed) {
-            self.lost.fetch_add(1, Ordering::Relaxed);
-
-            return Ok(());
-        }
-
-        self.send.send_to(data, addr).await
-    }
-}
+struct NetworkSendImpl<'a, const N: usize>(Sender<'a, MatterRawMutex, heapless::Vec<u8, N>>);
 
 impl<const N: usize> NetworkReceive for NetworkReceiveImpl<'_, N> {
     async fn wait_available(&mut self) -> Result<(), Error> {
@@ -484,13 +390,13 @@ impl<const N: usize> NetworkReceive for NetworkReceiveImpl<'_, N> {
     }
 
     async fn recv_from(&mut self, buffer: &mut [u8]) -> Result<(usize, Address), Error> {
-        let slot = self.0.receive().await;
+        let vec = self.0.receive().await;
 
-        let len = slot.len();
-        buffer[..len].copy_from_slice(&slot);
+        buffer[..vec.len()].copy_from_slice(vec);
+        let len = vec.len();
 
-        slot.receive_done();
+        self.0.receive_done();
 
-        Ok((len, self.1))
+        Ok((len, TEST_PEER_ADDR))
     }
 }

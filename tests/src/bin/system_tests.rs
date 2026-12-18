@@ -26,6 +26,8 @@ use std::net::UdpSocket;
 
 use async_signal::{Signal, Signals};
 
+use embassy_futures::select::{select, select4};
+
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 
 use futures_lite::StreamExt;
@@ -35,15 +37,15 @@ use log::{info, trace, warn};
 use rand::Rng;
 
 use rs_matter::bdx::{Bdx, BdxDownloadInitiator, PROTO_ID_BDX};
-use rs_matter::crypto::{default_crypto, Crypto, CryptoSensitive, Digest};
+use rs_matter::crypto::{default_crypto, Crypto};
 use rs_matter::dm::clusters::acl::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::adm_comm::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::app::level_control::LevelControlHooks;
 use rs_matter::dm::clusters::app::on_off::test::TestOnOffDeviceLogic;
 use rs_matter::dm::clusters::app::on_off::{self, OnOffHandler, OnOffHooks};
 use rs_matter::dm::clusters::basic_info::{
-    BasicInfoConfig, DeviceLocationConfig, PairingHintFlags, ProductAppearance, ProductColor,
-    ProductFinish, CLUSTER_DEVICE_LOCATION as BASIC_INFO_CLUSTER_DEVICE_LOCATION,
+    BasicInfoConfig, ColorEnum, DeviceLocationConfig, PairingHintFlags, ProductAppearance,
+    ProductFinishEnum, CLUSTER_DEVICE_LOCATION as BASIC_INFO_CLUSTER_DEVICE_LOCATION,
 };
 use rs_matter::dm::clusters::binding::{self, BindingHandler, Bindings};
 use rs_matter::dm::clusters::decl::scenes_management::FULL_CLUSTER as SCENES_FULL_CLUSTER;
@@ -56,7 +58,7 @@ use rs_matter::dm::clusters::gen_diag::{self, ClusterHandler as _, GenDiag};
 use rs_matter::dm::clusters::groupcast::{self, ClusterHandler as _, GroupcastHandler};
 use rs_matter::dm::clusters::groups::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::grp_key_mgmt::{self, ClusterHandler as _};
-use rs_matter::dm::clusters::icd_mgmt::{IcdModeConfig, LitIcd, LitIcdMgmtHandler};
+use rs_matter::dm::clusters::icd_mgmt::{ClusterHandler as _, Icd, IcdMgmtHandler, IcdModeConfig};
 use rs_matter::dm::clusters::identify::{self, IdentifyHandler};
 use rs_matter::dm::clusters::mode::{
     laundry_washer_mode, Mode, ModeChangeError, ModeHandler, ModeHooks, ModeId, ModeTag,
@@ -65,14 +67,12 @@ use rs_matter::dm::clusters::net_comm;
 use rs_matter::dm::clusters::noc::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::ota_prov::{
     ClusterAsyncHandler, DownloadProtocolEnum, OtaBdxHandler, OtaImageMeta, OtaImages,
-    OtaImagesRegistry, OtaProviderHandler, OtaQueryOutcome, OtaRequestorId, StatusEnum,
+    OtaImagesRegistry, OtaProviderHandler, OtaQueryOutcome, StatusEnum,
 };
 use rs_matter::dm::clusters::ota_req::{
     parse_bdx_url, ClusterHandler as _, OtaRequestorHandler, OtaState, Provider, Providers,
-    OTA_MAX_BLOCK_SIZE,
 };
 use rs_matter::dm::clusters::power_source::{self, PowerSourceConfig, PowerSourceHandler};
-use rs_matter::utils::futures::{select, select4, Coalesce};
 
 /// A second wired supply, modeled as powering EP1 specifically. Exists so the
 /// fixture mirrors upstream `all-clusters-app`'s shape of a PowerSource
@@ -101,26 +101,25 @@ use rs_matter::dm::devices::{
     DEV_TYPE_ROOT_NODE,
 };
 use rs_matter::dm::endpoints::{self, ROOT_ENDPOINT_ID};
+use rs_matter::dm::networks::eth::EthNetwork;
 use rs_matter::dm::networks::SysNetifs;
 use rs_matter::dm::{
-    Async, AttrChangeNotifier, Cluster, DataModel, Dataver, DeviceType, Endpoint, EventEmitter,
-    Node, SemanticTag,
+    Async, AttrChangeNotifier, Cluster, DataModel, Dataver, DeviceType, Endpoint, Node, SemanticTag,
 };
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::im::PROTO_ID_INTERACTION_MODEL;
-use rs_matter::im::{InteractionModel, InteractionModelState};
-use rs_matter::ota::{OtaImageHeader, OTA_IMAGE_DIGEST_SHA256};
+use rs_matter::im::{EthInteractionModelState, InteractionModel};
 use rs_matter::pairing::qr::QrTextType;
 use rs_matter::pairing::DiscoveryCapabilities;
 use rs_matter::persist::KvBlobStoreAccess;
 use rs_matter::respond::{ChainedExchangeHandler, Responder};
 use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
-use rs_matter::sc::ExchangeInitiator as _;
 use rs_matter::sc::SecureChannel;
 use rs_matter::transport::exchange::Exchange;
-use rs_matter::transport::MatterBuffers;
+use rs_matter::transport::exchange::MatterBuffers;
+use rs_matter::utils::cell::RefCell;
 use rs_matter::utils::init::InitMaybeUninit;
-use rs_matter::utils::sync::blocking::Mutex;
+use rs_matter::utils::select::Coalesce;
 use rs_matter::utils::sync::Notification;
 use rs_matter::{clusters, devices, Matter};
 
@@ -145,12 +144,9 @@ use pipe::run_app_pipe_actions;
 // as well as just allocating the objects on-stack or on the heap.
 static MATTER: StaticCell<Matter> = StaticCell::new();
 static BUFFERS: StaticCell<MatterBuffers<20>> = StaticCell::new();
-#[cfg(feature = "test-tcp")]
-static TCP_BUFFERS: StaticCell<rs_matter::transport::network::tcp::TcpNetworkBuffers> =
-    StaticCell::new();
-static UNIT_TESTING_DATA: StaticCell<Mutex<UnitTestingHandlerData>> = StaticCell::new();
+static UNIT_TESTING_DATA: StaticCell<RefCell<UnitTestingHandlerData>> = StaticCell::new();
 static GEN_DIAG: StaticCell<TestEventTriggerDiag> = StaticCell::new();
-static ICD: StaticCell<LitIcd> = StaticCell::new();
+static ICD: StaticCell<Icd> = StaticCell::new();
 const SCENES_CAPACITY: usize = 16;
 // Scenes Management is mandatory for the On/Off Light device type, so both
 // light endpoints host it. The scene table is per-endpoint, hence one state
@@ -200,12 +196,10 @@ fn main() -> Result<(), Error> {
         comm_data.discriminator, passcode, port,
     );
 
-    let matter = MATTER.uninit().init_with(Matter::init(
-        &BASIC_INFO,
-        comm_data.into(),
-        &TEST_DEV_ATT,
-        port,
-    ));
+    let matter =
+        MATTER
+            .uninit()
+            .init_with(Matter::init(&BASIC_INFO, comm_data, &TEST_DEV_ATT, port));
 
     // Persistence
     let store = args::file_kv_store();
@@ -213,10 +207,10 @@ fn main() -> Result<(), Error> {
     // Create the transport buffers
     let buffers = BUFFERS.uninit().init_with(MatterBuffers::init());
 
-    // Create the data model state (subscriptions, events).
+    // Create the data model state (subscriptions, events, network store).
     // Persistent subscriptions are compiled in via the `persistent-subscriptions`
     // feature, so a subscriber keeps its subscription across a reboot.
-    let state: InteractionModelState = InteractionModelState::new();
+    let state: EthInteractionModelState = EthInteractionModelState::new(EthNetwork::new_default());
 
     // Bind the KV access object (the KV scratch buffer lives in `Matter`).
     let kv = matter.kv(store);
@@ -239,7 +233,6 @@ fn main() -> Result<(), Error> {
     let on_off_handler_1 = OnOffHandler::new_standalone(
         Dataver::new_rand(&mut rand),
         1,
-        rs_matter::persist::VENDOR_KEYS_START + 0x10,
         TestOnOffDeviceLogic::new(false),
     );
 
@@ -247,7 +240,6 @@ fn main() -> Result<(), Error> {
     let on_off_handler_2 = OnOffHandler::new_standalone(
         Dataver::new_rand(&mut rand),
         2,
-        rs_matter::persist::VENDOR_KEYS_START + 0x11,
         TestOnOffDeviceLogic::new(false),
     );
 
@@ -259,13 +251,11 @@ fn main() -> Result<(), Error> {
 
     let scenes_handler_1 = ScenesHandler::new(
         Dataver::new_rand(&mut rand),
-        matter,
         scenes_state_1,
         (&on_off_handler_1, ()),
     );
     let scenes_handler_2 = ScenesHandler::new(
         Dataver::new_rand(&mut rand),
-        matter,
         scenes_state_2,
         (&on_off_handler_2, ()),
     );
@@ -294,7 +284,7 @@ fn main() -> Result<(), Error> {
     let time_zone_store: &TimeZoneStore = TIME_ZONE_STORE.init(TimeZoneStore::new());
 
     let time_sync_handler =
-        TimeSyncHandler::new_with_time_zone(Dataver::new_rand(&mut rand), matter, time_zone_store);
+        TimeSyncHandler::new_with_time_zone(Dataver::new_rand(&mut rand), time_zone_store);
     let binding_handler_ep1 = BindingHandler::new(Dataver::new_rand(&mut rand), 1, bindings);
 
     // Identify handlers for EP1/EP2 — owned by `main` (rather than moved
@@ -306,7 +296,7 @@ fn main() -> Result<(), Error> {
     // Our unit testing cluster data
     let unit_testing_data = UNIT_TESTING_DATA
         .uninit()
-        .init_with(Mutex::init(UnitTestingHandlerData::init()));
+        .init_with(RefCell::init(UnitTestingHandlerData::init()));
 
     // `--app-pipe <path>` is only ever supplied by `TC_BINFO_3_2`. We use it
     // as the trigger to switch the device's BasicInformation cluster metadata
@@ -349,13 +339,6 @@ fn main() -> Result<(), Error> {
         &NODE
     };
 
-    #[cfg(feature = "test-tcp")]
-    matter.transport().set_tcp_capability(
-        rs_matter::transport::network::tcp::TcpCapability::ServerOnly(
-            rs_matter::transport::MAX_RX_BUF_SIZE as u32,
-        ),
-    );
-
     // Dump the data model as JSON for `cargo xtask pics`, then exit.
     if args::dump_pics_json(matter, node)? {
         return Ok(());
@@ -372,11 +355,9 @@ fn main() -> Result<(), Error> {
     // both survive a reboot. Only the persistence epoch is ours to pick: the
     // counter's starting value is the stored boundary, or a random one on a
     // first boot.
-    let icd: &'static LitIcd = ICD.uninit().init_with(LitIcd::init(
-        ICD_COUNTER_EPOCH,
-        ICD_MODE,
-        ICD_SIT_SLOW_POLL_MS,
-    ));
+    let icd: &'static Icd = ICD
+        .uninit()
+        .init_with(Icd::init(ICD_COUNTER_EPOCH, ICD_MODE));
 
     let gen_diag: &'static dyn GenDiag = if let Some(key) = parse_enable_key_override() {
         info!("TestEventTrigger enabled with configured 16-byte key");
@@ -394,7 +375,6 @@ fn main() -> Result<(), Error> {
         &crypto,
         buffers,
         data_model(
-            matter,
             node,
             gen_diag,
             rand,
@@ -422,7 +402,7 @@ fn main() -> Result<(), Error> {
 
     // Bring the Data Model to its operational state - before the responder
     // starts accepting commissioner traffic. This re-hydrates the IM state
-    // (events epoch), replays any persisted subscriptions into
+    // (events epoch, network store), replays any persisted subscriptions into
     // the reporter's table (so a subscriber that had a subscription before this
     // reboot keeps receiving reports instead of having to notice the loss and
     // re-subscribe), and delivers the `Startup` lifecycle op to all cluster
@@ -440,7 +420,7 @@ fn main() -> Result<(), Error> {
     let main_handler = ChainedExchangeHandler::new(
         PROTO_ID_INTERACTION_MODEL,
         &im,
-        SecureChannel::new(im.matter(), im.crypto(), &im),
+        SecureChannel::new(im.crypto(), &im),
     )
     .chain(
         PROTO_ID_BDX,
@@ -481,14 +461,13 @@ fn main() -> Result<(), Error> {
     // Optionally bind a TCP listener as well
     #[cfg(feature = "test-tcp")]
     let tcp = {
-        use rs_matter::transport::network::tcp::{TcpConfig, TcpNetwork, TcpNetworkBuffers};
+        use rs_matter::transport::network::tcp::TcpNetwork;
 
         let tcp_socket = async_io::Async::<std::net::TcpListener>::bind(bind_addr)?;
-        let tcp_buffers = TCP_BUFFERS.uninit().init_with(TcpNetworkBuffers::init());
 
         info!("TCP transport enabled, listening on {}", bind_addr);
 
-        TcpNetwork::new(tcp_socket, tcp_buffers, &TcpConfig::new())?
+        TcpNetwork::<8>::new(tcp_socket)
     };
 
     // Optionally create a chained UDP+TCP network
@@ -504,13 +483,6 @@ fn main() -> Result<(), Error> {
 
     // Run the Matter and mDNS transports
     let mut mdns = pin!(mdns::run_mdns(matter, &crypto));
-    #[cfg(feature = "test-tcp")]
-    let mut transport = pin!(select(
-        matter.run(&crypto, &mut net_send, &mut net_recv, &mut net_multicast),
-        tcp.run(),
-    )
-    .coalesce());
-    #[cfg(not(feature = "test-tcp"))]
     let mut transport = pin!(matter.run(&crypto, &mut net_send, &mut net_recv, &mut net_multicast));
 
     // We need to always print the QR text, because the test runner expects it to be printed
@@ -597,11 +569,12 @@ fn main() -> Result<(), Error> {
 ///   cluster which we do not implement.
 const BASIC_INFO: BasicInfoConfig<'static> = BasicInfoConfig {
     product_appearance: ProductAppearance {
-        finish: ProductFinish::Satin,
-        color: Some(ProductColor::Purple),
+        finish: ProductFinishEnum::Satin,
+        color: Some(ColorEnum::Purple),
     },
     device_type: Some(0x0101),
     pairing_hint: PairingHintFlags::PRESS_RESET_BUTTON,
+    tcp_supported: cfg!(feature = "test-tcp"),
     max_paths_per_invoke: 1,
     // Session Idle/Active Intervals (ms). Advertised as the SII/SAI DNS-SD keys;
     // an ICD must publish them so discovery knows its polling cadence.
@@ -712,8 +685,6 @@ const EP0_DEVICE_TYPES: &[DeviceType] = devices!(
 );
 
 /// The EP0 cluster set of the default [`NODE`]:
-/// - `SoftwareDiagnostics` declares `SoftwareFault`, which the test event
-///   trigger emits (`TC_DGSW_2_2`);
 /// - `TimeSynchronization` claims `TIME_SYNC_CLIENT` so the device advertises
 ///   `TrustedTimeSource` + `SetTrustedTimeSource` — exercised by
 ///   `TC_TIMESYNC_2_13`, consumed by [`time_sync::client::TimeSyncClient`];
@@ -727,7 +698,6 @@ const EP0_DEVICE_TYPES: &[DeviceType] = devices!(
 ///   `is_battery_powered()`-style probes.
 const EP0_CLUSTERS: &[Cluster<'static>] = clusters!(
     eth,
-    sw_diag(software_fault),
     time_sync(time_zone, time_sync_client);
     groups::GroupsHandler::CLUSTER,
     user_label::CLUSTER,
@@ -757,7 +727,6 @@ const EP0_CLUSTERS: &[Cluster<'static>] = clusters!(
 const EP0_CLUSTERS_GROUPCAST: &[Cluster<'static>] = clusters!(
     eth,
     acl(aux),
-    sw_diag(software_fault),
     time_sync(time_zone, time_sync_client);
     groups::GroupsHandler::CLUSTER,
     groupcast::GroupcastHandler::CLUSTER,
@@ -868,6 +837,10 @@ impl ModeHooks for LaundryWasherModeLogic {
         WASH_CYCLES
     }
 
+    fn current_mode(&self) -> ModeId {
+        self.current.get()
+    }
+
     fn change_to_mode(&self, mode: ModeId) -> Result<(), ModeChangeError> {
         trace!("LaundryWasherModeLogic: wash cycle -> {mode}");
         self.current.set(mode);
@@ -943,11 +916,9 @@ const DIAGNOSTIC_LOGS_CLUSTER: Cluster<'static> = <DiagLogsHandler<
     &LogFileProvider,
 > as diag_logs::ClusterAsyncHandler>::CLUSTER;
 
-/// The ICD Management cluster metadata, as served by [`LitIcdMgmtHandler`]
-/// (so `NODE`'s declaration matches the handler). The Dynamic SIT/LIT variant:
-/// the `TestIcdManagementCluster` YAML expects the reference LIT-ICD fixture's
-/// `FeatureMap` of `0x0F`.
-const ICD_MGMT_CLUSTER: Cluster<'static> = LitIcdMgmtHandler::CLUSTER_DSLS;
+/// The ICD Management cluster metadata, exactly as served by
+/// [`IcdMgmtHandler`] (so `NODE`'s declaration matches the handler).
+const ICD_MGMT_CLUSTER: Cluster<'static> = IcdMgmtHandler::CLUSTER;
 
 /// Mode config the test ICD advertises. Spec-valid for a LIT-capable device
 /// (idle within `[1, 64800]` s, `idle*1000 >= active`, `threshold >= 5000`), and
@@ -961,11 +932,6 @@ const ICD_MODE: IcdModeConfig = IcdModeConfig {
     user_active_mode_trigger_hint: 0x111D,
     user_active_mode_trigger_instruction: "Press the button to wake the device",
 };
-
-/// The slow poll while the test ICD operates as a SIT. The test harness runs on
-/// a LAN, so the device might as well be quick to reach before it is
-/// registered; the value is otherwise arbitrary.
-const ICD_SIT_SLOW_POLL_MS: u32 = 5000;
 
 /// The Check-In counter epoch — how far ahead each persisted boundary jumps, so
 /// the counter survives reboots without a flash write per message.
@@ -1023,7 +989,7 @@ const NODE_BINFO_PROVISIONAL: Node<'static> = Node {
                 groups::GroupsHandler::CLUSTER,
                 user_label::CLUSTER,
                 binding::CLUSTER,
-                net_comm::cluster(net_comm::NetworkType::Ethernet),
+                net_comm::NetworkType::Ethernet.cluster(),
                 eth_diag::EthDiagHandler::CLUSTER,
                 // OTA clusters present on every variant (see `NODE`).
                 OTA_PROVIDER_CLUSTER,
@@ -1047,11 +1013,10 @@ const NODE_BINFO_PROVISIONAL: Node<'static> = Node {
 // the parameter list. Suppressing here is cleaner than abstracting.
 #[allow(clippy::too_many_arguments)]
 fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
-    matter: &'a Matter<'a>,
     node: &'static Node<'static>,
     gen_diag: &'a dyn GenDiag,
     mut rand: impl Rng + Copy,
-    unit_testing_data: &'a Mutex<UnitTestingHandlerData>,
+    unit_testing_data: &'a RefCell<UnitTestingHandlerData>,
     on_off_1: &'a OnOffHandler<'a, OH, LH>,
     on_off_2: &'a OnOffHandler<'a, OH, LH>,
     scenes_1: ScenesHandler<'a, SCENES_CAPACITY, (&'a OnOffHandler<'a, OH, LH>, ())>,
@@ -1066,7 +1031,7 @@ fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
     ota_state: &'a OtaState,
     dlog_buffers: &'a MatterBuffers<2>,
     log_provider: &'a LogFileProvider,
-    icd: &'a LitIcd,
+    icd: &'a Icd,
     time_sync_handler: &'a TimeSyncHandler<'a>,
 ) -> impl DataModel + 'a {
     (
@@ -1074,7 +1039,7 @@ fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
         endpoints::EthSysHandlerBuilder::new()
             .gen_diag(gen_diag)
             .netif_diag(&SysNetifs)
-            .build(matter, rand)
+            .build(rand)
             // TimeSync with the `TIME_ZONE` feature: shadows the plain
             // TimeSync handler inside the sys chain above (chained-later =
             // matched-first), adding SetTimeZone/SetDSTOffset storage, the
@@ -1098,19 +1063,15 @@ fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
             // is in `NODE` and `NODE_BINFO_PROVISIONAL` above.
             .chain(
                 |e, c| e == ROOT_ENDPOINT_ID && c == groups::GroupsHandler::CLUSTER.id,
-                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter).adapt()),
+                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             // Groupcast at the root endpoint - the unified group-management
             // interface over the same per-fabric group table Groups uses.
             .chain(
                 |e, c| e == ROOT_ENDPOINT_ID && c == groupcast::GroupcastHandler::CLUSTER.id,
                 Async(
-                    GroupcastHandler::new(
-                        Dataver::new_rand(&mut rand),
-                        matter,
-                        groupcast::Feature::all(),
-                    )
-                    .adapt(),
+                    GroupcastHandler::new(Dataver::new_rand(&mut rand), groupcast::Feature::all())
+                        .adapt(),
                 ),
             )
             // UserLabel handler at the root endpoint. Wired here for
@@ -1149,7 +1110,6 @@ fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
                 Async(
                     groups::GroupsHandler::new_with_identify(
                         Dataver::new_rand(&mut rand),
-                        matter,
                         identify_handler_ep1,
                     )
                     .adapt(),
@@ -1170,7 +1130,7 @@ fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
             )
             .chain(
                 |e, c| e == 1 && c == TestOnOffDeviceLogic::CLUSTER.id,
-                Async(on_off::HandlerAdaptor(on_off_1)),
+                on_off::HandlerAsyncAdaptor(on_off_1),
             )
             .chain(
                 |e, c| e == 1 && c == SCENES_FULL_CLUSTER.id,
@@ -1180,7 +1140,6 @@ fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
                 |e, c| e == 1 && c == LaundryWasherModeLogic::CLUSTER.id,
                 Async(laundry_washer_mode::HandlerAdaptor(ModeHandler::new(
                     Dataver::new_rand(&mut rand),
-                    rs_matter::persist::VENDOR_KEYS_START + 0x12,
                     LaundryWasherModeLogic::new(),
                 ))),
             )
@@ -1206,7 +1165,6 @@ fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
                 Async(
                     groups::GroupsHandler::new_with_identify(
                         Dataver::new_rand(&mut rand),
-                        matter,
                         identify_handler_ep2,
                     )
                     .adapt(),
@@ -1214,7 +1172,7 @@ fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
             )
             .chain(
                 |e, c| e == 2 && c == TestOnOffDeviceLogic::CLUSTER.id,
-                Async(on_off::HandlerAdaptor(on_off_2)),
+                on_off::HandlerAsyncAdaptor(on_off_2),
             )
             .chain(
                 |e, c| e == 2 && c == SCENES_FULL_CLUSTER.id,
@@ -1225,7 +1183,7 @@ fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
             // the cluster (gated behind `--filepath`), so it is inert otherwise.
             .chain(
                 |e, c| e == ROOT_ENDPOINT_ID && c == OTA_PROVIDER_CLUSTER.id,
-                OtaProviderHandler::new(Dataver::new_rand(&mut rand), matter, ota_images).adapt(),
+                OtaProviderHandler::new(Dataver::new_rand(&mut rand), ota_images).adapt(),
             )
             // OTA Software Update Requestor on the root endpoint (OTA role).
             // Inert unless an and an
@@ -1236,7 +1194,6 @@ fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
                 Async(
                     OtaRequestorHandler::new(
                         Dataver::new_rand(&mut rand),
-                        matter,
                         ota_providers,
                         ota_state,
                     )
@@ -1247,18 +1204,13 @@ fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
             // streaming) is driven as part of this chain by `im.run()`.
             .chain(
                 |e, c| e == ROOT_ENDPOINT_ID && c == DIAGNOSTIC_LOGS_CLUSTER.id,
-                DiagLogsHandler::new(
-                    Dataver::new_rand(&mut rand),
-                    matter,
-                    dlog_buffers,
-                    log_provider,
-                )
-                .adapt(),
+                DiagLogsHandler::new(Dataver::new_rand(&mut rand), dlog_buffers, log_provider)
+                    .adapt(),
             )
             // ICD Management (Check-In Protocol) on the root endpoint.
             .chain(
                 |e, c| e == ROOT_ENDPOINT_ID && c == ICD_MGMT_CLUSTER.id,
-                Async(LitIcdMgmtHandler::new(Dataver::new_rand(&mut rand), matter, icd).adapt()),
+                Async(IcdMgmtHandler::new(Dataver::new_rand(&mut rand), icd).adapt()),
             )
             // PowerSource on the root endpoint; the fixture is mains-powered.
             .chain(
@@ -1321,12 +1273,14 @@ struct TestEventTriggerDiag {
     enable_key: [u8; 16],
     /// The shared ICD state, so the counter-invalidation triggers can jump the
     /// Check-In counter in place.
-    icd: &'static LitIcd,
+    icd: &'static Icd,
 }
 
 /// Fires when a counter-invalidation trigger moved the persist boundary, asking
 /// the async drainer to write it to KV.
 static ICD_COUNTER_PERSIST_NOTIFY: Notification<CriticalSectionRawMutex> = Notification::new();
+
+impl rs_matter::utils::sync::DynBase for TestEventTriggerDiag {}
 
 impl GenDiag for TestEventTriggerDiag {
     fn test_event_triggers_enabled(&self) -> Result<bool, Error> {
@@ -1432,7 +1386,7 @@ where
 /// itself jumps the in-RAM counter synchronously (so the immediate `ICDCounter`
 /// read is correct); only the KV write is deferred here.
 async fn persist_icd_counter_on_trigger(
-    icd: &LitIcd,
+    icd: &Icd,
     kv: &impl KvBlobStoreAccess,
 ) -> Result<(), Error> {
     loop {
@@ -1443,71 +1397,59 @@ async fn persist_icd_counter_on_trigger(
 
 /// The BDX file designator for the single OTA image we serve (also reused as the
 /// `UpdateToken`, which it fits at 19 bytes within the spec's 8..=32 bound).
-const OTA_FILE_DESIGNATOR: &str = "rs-matter-ota-image";
+const OTA_FILE_DESIGNATOR: &[u8] = b"rs-matter-ota-image";
+
+/// The software version we offer. Must match the `-vn 2` that the OTA test
+/// harness passes to `ota_image_tool create`, so the CHIP requestor accepts the
+/// offered image (its version must be strictly newer than the requestor's).
+const OTA_OFFERED_VERSION: u32 = 2;
 
 /// A file-backed [`OtaImagesRegistry`] + [`OtaImages`] for the OTA Provider role:
 /// it offers, and serves over BDX, the single Matter OTA image file given via
-/// `--filepath`, as its header describes it. Inert without a path.
+/// `--filepath`. Active only when a path is supplied (the OTA gate); otherwise
+/// `query`/`size` report nothing so the provider is inert.
 struct OtaFileImages {
     path: Option<String>,
-    /// The prefix and the header of the image file.
-    header: std::vec::Vec<u8>,
     size: u64,
 }
 
 impl OtaFileImages {
     fn new(path: Option<String>) -> Self {
-        let (header, size) = path
+        let size = path
             .as_ref()
-            .map(|path| {
-                let image = std::fs::read(path).expect("Cannot read the OTA image file");
-                let (_, payload_offset) =
-                    OtaImageHeader::decode(&image).expect("Not a Matter OTA image file");
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
 
-                (image[..payload_offset].to_vec(), image.len() as u64)
-            })
-            .unwrap_or_default();
-
-        Self { path, header, size }
+        Self { path, size }
     }
 }
 
 impl OtaImagesRegistry for OtaFileImages {
     async fn query<'b>(
         &self,
-        _requestor: OtaRequestorId,
         _vendor_id: u16,
         _product_id: u16,
-        current_version: u32,
+        _current_version: u32,
         _requestor_can_consent: bool,
-        buf: &'b mut [u8],
+        designator_buf: &'b mut [u8],
     ) -> OtaQueryOutcome<'b> {
         if self.path.is_none() {
             return OtaQueryOutcome::NotAvailable;
         }
 
-        let Ok((header, _)) = OtaImageHeader::decode(&self.header) else {
+        let Some(slot) = designator_buf.get_mut(..OTA_FILE_DESIGNATOR.len()) else {
             return OtaQueryOutcome::NotAvailable;
         };
-
-        // Any vendor and product, like CHIP's single-file provider: the upstream
-        // test image is for VID 0xDEAD / PID 0xBEEF.
-        if !header.is_update_for(current_version) {
-            return OtaQueryOutcome::NotAvailable;
-        }
-
-        let Some((version_str, buf)) = copy_str(buf, header.software_version_str) else {
-            return OtaQueryOutcome::NotAvailable;
-        };
-        let Some((file_designator, _)) = copy_str(buf, OTA_FILE_DESIGNATOR) else {
-            return OtaQueryOutcome::NotAvailable;
-        };
+        slot.copy_from_slice(OTA_FILE_DESIGNATOR);
+        // `OTA_FILE_DESIGNATOR` is ASCII, so this is always valid UTF-8.
+        let file_designator = core::str::from_utf8(slot).unwrap();
 
         OtaQueryOutcome::Available(OtaImageMeta {
-            version: header.software_version,
-            version_str,
+            version: OTA_OFFERED_VERSION,
             file_designator,
-            update_token: OTA_FILE_DESIGNATOR.as_bytes(),
+            update_token: OTA_FILE_DESIGNATOR,
+            size: Some(self.size),
             user_consent_needed: false,
         })
     }
@@ -1515,8 +1457,7 @@ impl OtaImagesRegistry for OtaFileImages {
 
 impl OtaImages for OtaFileImages {
     async fn size(&self, file_designator: &[u8]) -> Option<u64> {
-        (self.path.is_some() && file_designator == OTA_FILE_DESIGNATOR.as_bytes())
-            .then_some(self.size)
+        (self.path.is_some() && file_designator == OTA_FILE_DESIGNATOR).then_some(self.size)
     }
 
     async fn read(
@@ -1527,7 +1468,7 @@ impl OtaImages for OtaFileImages {
     ) -> Result<usize, Error> {
         use std::io::{Read, Seek, SeekFrom};
 
-        if file_designator != OTA_FILE_DESIGNATOR.as_bytes() {
+        if file_designator != OTA_FILE_DESIGNATOR {
             return Err(rs_matter::error::ErrorCode::NotFound.into());
         }
         let Some(path) = &self.path else {
@@ -1543,14 +1484,6 @@ impl OtaImages for OtaFileImages {
 
         Ok(n)
     }
-}
-
-/// Copy `s` to the start of `buf`, returning the copy and the rest of `buf`.
-fn copy_str<'b>(buf: &'b mut [u8], s: &str) -> Option<(&'b str, &'b mut [u8])> {
-    let (head, rest) = buf.split_at_mut_checked(s.len())?;
-    head.copy_from_slice(s.as_bytes());
-
-    Some((core::str::from_utf8(head).ok()?, rest))
 }
 
 /// A file-backed [`DiagLogs`] for the `TestDiagnosticLogs` itest:
@@ -1612,14 +1545,14 @@ impl DiagLogs for LogFileProvider {
 
 /// OTA Requestor role (active only when `--otaDownloadPath` is given): on each
 /// `AnnounceOTAProvider`, query the announced provider, download its image over
-/// BDX, write the payload following the OTA header to the download path, and
-/// print "OTA image downloaded" (the line the test harness waits for).
+/// BDX, strip the Matter OTA header, write the raw payload to the download path,
+/// and print "OTA image downloaded" (the line the test harness waits for).
 async fn run_ota_requestor(
     matter: &Matter<'_>,
     crypto: impl Crypto,
     providers: &Providers,
     ota_state: &OtaState,
-    notifier: impl AttrChangeNotifier + EventEmitter,
+    notifier: &dyn AttrChangeNotifier,
     download_path: Option<String>,
 ) -> Result<(), Error> {
     let Some(download_path) = download_path else {
@@ -1640,7 +1573,7 @@ async fn run_ota_requestor(
                 &crypto,
                 &provider,
                 ota_state,
-                &notifier,
+                notifier,
                 &download_path,
             )
             .await
@@ -1654,19 +1587,17 @@ async fn run_ota_requestor(
     }
 }
 
-/// Query `provider`, download the offered image over BDX, and write its checked
-/// payload to `download_path`.
+/// Query `provider`, download the offered image over BDX, strip the OTA header,
+/// and write the raw payload to `download_path`.
 async fn download_image(
     matter: &Matter<'_>,
     crypto: &impl Crypto,
     provider: &Provider,
     ota_state: &OtaState,
-    notifier: impl AttrChangeNotifier + EventEmitter,
+    notifier: &dyn AttrChangeNotifier,
     download_path: &str,
 ) -> Result<(), Error> {
-    use std::io::Write;
-
-    let update = ota_state.initiate_update(&notifier);
+    let update = ota_state.initiate_update(notifier);
     update.querying();
 
     // Copy out the `bdx://` image URI before the response buffer is released.
@@ -1682,62 +1613,35 @@ async fn download_image(
                 .ok_or(ErrorCode::NoSpace)?
                 .copy_from_slice(uri);
 
-            Ok(Some((uri.len(), resp.software_version()?)))
+            Ok(Some(uri.len()))
         })
         .await?;
 
-    let Some((uri_len, version)) = found else {
+    let Some(uri_len) = found else {
         return Ok(());
     };
-    if let Some(version) = version {
-        update.set_target_version(version);
-    }
     let uri = core::str::from_utf8(&uri_buf[..uri_len]).map_err(|_| ErrorCode::InvalidData)?;
     let (node_id, fd) = parse_bdx_url(uri)?;
 
     update.downloading(Some(0));
 
-    // No vendor or product check: the upstream test image is for 0xDEAD / 0xBEEF.
+    // Download the whole (small, test) OTA image over BDX into memory.
     let exchange = Exchange::initiate(matter, crypto, provider.fab_idx, node_id).await?;
-    let mut reader = exchange
-        .download(fd.as_bytes(), None, OTA_MAX_BLOCK_SIZE)
-        .await?;
-
-    let mut header_buf = [0u8; 512];
-    let header = OtaImageHeader::load(&mut reader, &mut header_buf).await?;
-    if header.image_digest_type != OTA_IMAGE_DIGEST_SHA256 {
-        return Err(ErrorCode::InvalidData.into());
-    }
-
-    // Write the payload as it arrives, hashing it on the way.
-    let mut file = std::fs::File::create(download_path).map_err(|_| ErrorCode::Invalid)?;
-    let mut hasher = crypto.hash()?;
-    let mut remaining = header.payload_size;
+    let mut reader = exchange.download(fd.as_bytes(), None).await?;
+    let mut image: std::vec::Vec<u8> = std::vec::Vec::new();
     let mut buf = [0u8; 1024];
-
-    while remaining > 0 {
-        let len = remaining.min(buf.len() as u64) as usize;
-        let n = reader.read(&mut buf[..len]).await?;
+    loop {
+        let n = reader.read(&mut buf).await?;
         if n == 0 {
-            // The transfer ended before the payload did.
-            return Err(ErrorCode::InvalidData.into());
+            break;
         }
-
-        hasher.update(&buf[..n])?;
-        file.write_all(&buf[..n]).map_err(|_| ErrorCode::Invalid)?;
-        remaining -= n as u64;
+        image.extend_from_slice(&buf[..n]);
     }
 
-    // Nothing may follow the payload; reading to the end completes the transfer.
-    if reader.read(&mut buf).await? != 0 {
-        return Err(ErrorCode::InvalidData.into());
-    }
-
-    let mut digest = CryptoSensitive::new();
-    hasher.finish(&mut digest)?;
-    if digest.access().as_slice() != header.image_digest.0 {
-        return Err(ErrorCode::InvalidData.into());
-    }
+    // Strip the Matter OTA header and write the raw payload; a real device would
+    // instead stream blocks to a firmware slot and verify as it goes.
+    let payload = strip_ota_header(&image)?;
+    std::fs::write(download_path, payload).map_err(|_| ErrorCode::Invalid)?;
 
     update.applying();
     // The exact substring the harness's `WaitForMessage` blocks on.
@@ -1745,4 +1649,20 @@ async fn download_image(
     update.complete();
 
     Ok(())
+}
+
+/// Strip the Matter OTA image fixed header (`<u32 magic><u64 totalSize><u32
+/// headerSize>` followed by `headerSize` TLV bytes), returning the raw payload.
+fn strip_ota_header(image: &[u8]) -> Result<&[u8], Error> {
+    const MAGIC: u32 = 0x1BEE_F11E;
+    const FIXED: usize = 16; // u32 magic + u64 total size + u32 header size
+
+    if image.len() < FIXED || u32::from_le_bytes(image[0..4].try_into().unwrap()) != MAGIC {
+        return Err(ErrorCode::InvalidData.into());
+    }
+    let header_size = u32::from_le_bytes(image[12..16].try_into().unwrap()) as usize;
+
+    image
+        .get(FIXED + header_size..)
+        .ok_or_else(|| ErrorCode::InvalidData.into())
 }

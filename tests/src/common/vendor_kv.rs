@@ -21,8 +21,8 @@
 //! KVS under the vendor key range.
 //!
 //! The drivers model devices whose application state outlives a restart - a
-//! thermostat's setpoints, a heating element's energy counter - because several
-//! tests restart the DUT mid-run and then assert on what came back.
+//! light's OnOff state, its startup color temperature - because several tests
+//! restart the DUT mid-run and then assert on what came back.
 //!
 //! Keeping that state in the same store as the Matter state is what makes a
 //! factory reset mean what the tests assume: the harness unlinks the KVS file
@@ -33,21 +33,18 @@
 use rs_matter::error::Error;
 use rs_matter::persist::{KvBlobStoreAccess, VENDOR_KEYS_START};
 
-/// The key the Thermostat cluster handler persists its non-volatile
-/// attributes under. The handler owns the blob; this only reserves the key.
-pub const THERMOSTAT_STATE_KEY: u16 = VENDOR_KEYS_START;
+/// The OnOff state and `StartUpOnOff` of the light, as one byte.
+pub const ON_OFF_STATE_KEY: u16 = VENDOR_KEYS_START;
 
-/// The heating element's lifetime energy counter, as a little-endian `i64` in
-/// milliwatt-seconds. Reported (divided down to mWh) as the Electrical Energy
-/// Measurement cluster's `CumulativeEnergyImported`.
-pub const HEATING_ELEMENT_ENERGY_KEY: u16 = VENDOR_KEYS_START + 1;
+/// `StartUpColorTemperatureMireds`, as a little-endian `u16`. Absent for null.
+pub const START_UP_CT_KEY: u16 = VENDOR_KEYS_START + 1;
 
 /// An object-safe view of a [`KvBlobStoreAccess`].
 ///
 /// [`KvBlobStoreAccess::access`] is generic over its closure, so there is no
 /// `&dyn KvBlobStoreAccess`. The device-logic structs need to hold a handle to
 /// the store without becoming generic themselves - they are named bare in
-/// `FnMatcher` expressions, as `ThermostatDeviceLogic::CLUSTER` - so this narrows
+/// `FnMatcher` expressions, as `OnOffDeviceLogic::CLUSTER` - so this narrows
 /// the store down to the three whole-blob operations they actually use.
 pub trait VendorKv {
     /// Read the blob at `key` into `out`, returning how many bytes were
@@ -82,10 +79,10 @@ where
     }
 
     fn store_blob(&self, key: u16, data: &[u8]) -> Result<(), Error> {
-        self.access(|store, buf| Ok(store.store(key, data, buf)?))
+        self.access(|store, buf| store.store(key, data, buf))
     }
 
     fn remove_blob(&self, key: u16) -> Result<(), Error> {
-        self.access(|store, buf| Ok(store.remove(key, buf)?))
+        self.access(|store, buf| store.remove(key, buf))
     }
 }

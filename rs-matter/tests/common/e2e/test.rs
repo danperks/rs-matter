@@ -17,13 +17,17 @@
 
 #![allow(unused)]
 
+use embassy_futures::block_on;
+use embassy_futures::select::select;
+
+use embassy_time::{Duration, Timer};
+
 use rs_matter::crypto::Crypto;
 use rs_matter::dm::DataModel;
 use rs_matter::error::Error;
 use rs_matter::transport::exchange::{Exchange, MessageMeta};
-use rs_matter::utils::futures::{block_on, select, Coalesce};
+use rs_matter::utils::select::Coalesce;
 use rs_matter::utils::storage::WriteBuf;
-use rs_matter::utils::timers::{Duration, Timer};
 
 use super::E2eRunner;
 
@@ -131,7 +135,7 @@ impl<C: Crypto> E2eRunner<C> {
                 self.execute_server_part_of_test(exchange, &test).await?;
             }
             E2eTestDirection::ServerInitiated => {
-                let mut peer_exchange = Exchange::accept(self.matter_client().transport()).await?;
+                let mut peer_exchange = Exchange::accept(self.matter_client()).await?;
                 self.execute_server_part_of_test(&mut peer_exchange, &test)
                     .await?;
                 self.execute_client_part_of_test(&mut peer_exchange, &test)

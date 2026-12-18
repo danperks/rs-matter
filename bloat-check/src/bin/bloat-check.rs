@@ -78,22 +78,23 @@ use rs_matter::dm::networks::wireless::{
 use rs_matter::dm::networks::NetChangeNotif;
 use rs_matter::dm::{Async, Dataver, Endpoint, FnMatcher, Node};
 use rs_matter::error::Error;
-use rs_matter::im::{InteractionModel, InteractionModelState};
+use rs_matter::im::{InteractionModel, WirelessInteractionModelState};
 use rs_matter::pairing::qr::QrTextType;
 use rs_matter::pairing::DiscoveryCapabilities;
 use rs_matter::persist::{DummyKvBlobStore, SharedKvBlobStore};
 use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
 use rs_matter::tlv::Nullable;
+use rs_matter::transport::exchange::MatterBuffers;
 use rs_matter::transport::network::btp::Btp;
 use rs_matter::transport::network::mdns::builtin::{BuiltinMdns, Host};
 use rs_matter::transport::network::{
     Address, ChainedNetwork, Ipv4Addr, Ipv6Addr, NetworkReceive, NetworkSend, NoNetwork,
 };
-use rs_matter::transport::MatterBuffers;
+use rs_matter::utils::cell::RefCell;
 use rs_matter::utils::init::{init, Init, InitMaybeUninit};
 use rs_matter::utils::sync::blocking::Mutex;
-use rs_matter::utils::sync::MaybeSend;
+use rs_matter::utils::sync::DynBase;
 use rs_matter::{clusters, devices, handler_chain_type, root_endpoint, Matter, MATTER_PORT};
 
 // Baremetal entry point macro depending on target
@@ -157,11 +158,9 @@ macro_rules! unwrap {
 struct MatterStack<'a> {
     matter: Matter<'a>,
     buffers: MatterBuffers,
-    // The data model's consolidated state: subscriptions table and events queue.
-    state: InteractionModelState,
-    // The networks store of the Wifi interface, lent (`&mut`) to its Network
-    // Commissioning handler.
-    networks: WifiNetworks<3>,
+    // The data model's consolidated state: subscriptions table, events queue and
+    // the (Wifi) network store, all behind `InteractionModelState`.
+    state: WirelessInteractionModelState<WifiNetworks<3>>,
     net_ctl_state: NetCtlStateMutex,
     btp: Btp,
 }
@@ -177,8 +176,7 @@ impl<'a> MatterStack<'a> {
                 MATTER_PORT,
             ),
             buffers <- MatterBuffers::init(),
-            state <- InteractionModelState::init(),
-            networks <- WifiNetworks::init(),
+            state <- WirelessInteractionModelState::init(WifiNetworks::init()),
             net_ctl_state <- NetCtlState::init_with_mutex(),
             btp <- Btp::init(),
         })
@@ -191,16 +189,16 @@ impl<'a> MatterStack<'a> {
 type AppNetCtl<'a> = NetCtlWithStatusImpl<'a, FakeWifi>;
 type AppTransport<'a> = ChainedNetwork<FakeUdp, &'a Btp, fn(&Address) -> bool>;
 type AppDmHandler<'a> = handler_chain_type!(
-    FnMatcher => Async<on_off::HandlerAdaptor<on_off::OnOffHandler<'a, TestOnOffDeviceLogic, NoLevelControl>>>,
+    FnMatcher => on_off::HandlerAsyncAdaptor<on_off::OnOffHandler<'a, TestOnOffDeviceLogic, NoLevelControl>>,
     FnMatcher => Async<desc::HandlerAdaptor<DescHandler<'a>>>
-    | WifiSysHandler<'a, &'a mut WifiNetworks<3>, &'a AppNetCtl<'a>>
+    | WifiSysHandler<'a, &'a AppNetCtl<'a>>
 );
 type AppCrypto = RustCrypto<'static, WeakTestOnlyRand>;
 // A nameable no-op `KvBlobStoreAccess` for the static `#[task]` aliases below: a
 // `SharedKvBlobStore` over a `DummyKvBlobStore` with an empty (`KB = 0`) scratch buffer.
 // The real per-app buffer lives inside `Matter` (counted in the "Matter" line above), so
 // `KB = 0` here keeps this probe from double-counting it.
-type AppKvBuf = Mutex<[u8; 0]>;
+type AppKvBuf = Mutex<RefCell<[u8; 0]>>;
 type AppKv = SharedKvBlobStore<'static, DummyKvBlobStore, 0>;
 type AppInteractionModel<'a> = InteractionModel<
     'a,
@@ -208,6 +206,8 @@ type AppInteractionModel<'a> = InteractionModel<
     MatterBuffers,
     (Node<'a>, &'a AppDmHandler<'a>),
     &'static AppKv,
+    WifiNetworks<3>,
+    &'a AppNetCtl<'a>,
 >;
 type AppResponder<'d, 'a> = DefaultResponder<
     'd,
@@ -216,6 +216,8 @@ type AppResponder<'d, 'a> = DefaultResponder<
     MatterBuffers,
     (Node<'a>, &'a AppDmHandler<'a>),
     &'static AppKv,
+    WifiNetworks<3>,
+    &'a AppNetCtl<'a>,
 >;
 
 #[cfg_attr(target_os = "none", main)]
@@ -276,7 +278,11 @@ fn main() -> ! {
         size_of_val(stack.state.events()),
         &mut stack_total,
     );
-    report_size("Networks", size_of_val(&stack.networks), &mut stack_total);
+    report_size(
+        "Networks",
+        size_of_val(stack.state.networks()),
+        &mut stack_total,
+    );
     report_size(
         "NetCtl state",
         size_of_val(&stack.net_ctl_state),
@@ -317,22 +323,19 @@ fn main() -> ! {
     // unnameable `impl KvBlobStoreAccess`, which the static `#[task]` aliases above can't
     // name. This bloat probe fakes persistence anyway, so build a nameable `SharedKvBlobStore`
     // over a `DummyKvBlobStore` with an empty buffer; the data model holds it as `&'a K`.
-    let kv_buf = mk_static!(AppKvBuf, Mutex::new([0u8; 0]));
+    let kv_buf = mk_static!(AppKvBuf, Mutex::new(RefCell::new([0u8; 0])));
     let kv = &*mk_static!(AppKv, SharedKvBlobStore::new(DummyKvBlobStore, kv_buf));
 
     // A Wireless handler with a sample app cluster (on-off)
     let handler = mk_static!(
         AppDmHandler,
         data_model(
-            &stack.matter,
             rand,
             on_off::OnOffHandler::new_standalone(
                 Dataver::new_rand(&mut rand),
                 1,
-                rs_matter::persist::VENDOR_KEYS_START + 0x10,
                 TestOnOffDeviceLogic::new(true),
             ),
-            &mut stack.networks,
             net_ctl,
             net_ctl,
         )
@@ -340,16 +343,17 @@ fn main() -> ! {
 
     report_size("DM Handler size", size_of_val(&*handler), &mut aux_total);
 
-    // Data Model. Its `run` drives the operational Wifi connection manager of
-    // the Network Commissioning handler (no separate manager task).
+    // Data Model. `net_ctl` is wired in so the data model's `run` drives the
+    // operational Wifi connection manager itself (no separate manager task).
     let im = &*mk_static!(
         AppInteractionModel,
-        InteractionModel::new(
+        InteractionModel::new_with_net_ctl(
             &stack.matter,
             crypto,
             &stack.buffers,
             (NODE, handler),
             kv,
+            net_ctl,
             &stack.state,
         )
     );
@@ -621,22 +625,20 @@ const NODE: Node<'static> = Node {
 /// The Data Model handler for our Matter device.
 /// The handler is the root endpoint 0 handler plus the on-off handler and its descriptor.
 fn data_model<'a>(
-    matter: &'a Matter<'a>,
     mut rand: impl Rng + Copy,
     on_off: on_off::OnOffHandler<'a, TestOnOffDeviceLogic, NoLevelControl>,
-    networks: &'a mut WifiNetworks<3>,
     wifi_diag: &'a dyn WifiDiag,
     net_ctl: &'a AppNetCtl,
 ) -> AppDmHandler<'a> {
-    endpoints::WifiSysHandlerBuilder::new(networks, net_ctl, wifi_diag)
-        .build(matter, rand)
+    endpoints::WifiSysHandlerBuilder::new(net_ctl, wifi_diag)
+        .build(rand)
         .chain(
             |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
             Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
         )
         .chain(
             |e, c| e == 1 && c == TestOnOffDeviceLogic::CLUSTER.id,
-            Async(on_off::HandlerAdaptor(on_off)),
+            on_off::HandlerAsyncAdaptor(on_off),
         )
 }
 
@@ -669,6 +671,8 @@ impl NetworkSend for FakeUdp {
 /// A fake Wifi implemewntation
 struct FakeWifi;
 
+impl DynBase for FakeWifi {}
+
 impl NetCtl for FakeWifi {
     fn net_type(&self) -> NetworkType {
         NetworkType::Wifi
@@ -680,7 +684,7 @@ impl NetCtl for FakeWifi {
         _f: F,
     ) -> impl Future<Output = Result<(), NetCtlError>>
     where
-        F: FnMut(&NetworkScanInfo) -> Result<(), Error> + MaybeSend,
+        F: FnMut(&NetworkScanInfo) -> Result<(), Error>,
     {
         core::future::pending()
     }

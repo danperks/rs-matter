@@ -17,10 +17,13 @@
 
 //! Client-side write tests exercising the `WriteSender` API.
 
-use rs_matter::im::{AttrDataTag, ImStatusCode};
-use rs_matter::im::{ImClient, TxOutcome};
+use embassy_futures::block_on;
+use embassy_futures::select::select;
+
+use rs_matter::im::client::{ImClient, TxOutcome};
+use rs_matter::im::{AttrDataTag, IMStatusCode};
 use rs_matter::tlv::{TLVElement, TLVTag, ToTLV};
-use rs_matter::utils::futures::{block_on, select, Coalesce};
+use rs_matter::utils::select::Coalesce;
 
 use crate::common::e2e::im::echo_cluster;
 use crate::common::e2e::new_default_runner;
@@ -75,7 +78,7 @@ fn test_client_write_sender() {
                     let status = status.unwrap();
                     assert_eq!(
                         status.status.status,
-                        ImStatusCode::Success,
+                        IMStatusCode::Success,
                         "Write should succeed"
                     );
                     status_count += 1;

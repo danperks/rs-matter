@@ -42,6 +42,9 @@
 use core::pin::pin;
 use std::net::{TcpListener, UdpSocket};
 
+use embassy_futures::select::{select, select3, Either};
+use embassy_time::{Duration, Timer};
+
 use log::{debug, info, warn};
 
 use rand_core::Rng;
@@ -54,30 +57,28 @@ use rs_matter::crypto::{
 use rs_matter::dm::clusters::app::level_control::LevelControlHooks;
 use rs_matter::dm::clusters::app::on_off::{self, test::TestOnOffDeviceLogic, OnOffHooks};
 use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
+use rs_matter::dm::clusters::net_comm::DummyNetworks;
 use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::dm::devices::DEV_TYPE_ON_OFF_LIGHT;
-use rs_matter::dm::networks::SysNetifs;
+use rs_matter::dm::networks::unix::UnixNetifs;
 use rs_matter::dm::{endpoints, Async, DataModel, Dataver, Endpoint, Node};
 use rs_matter::error::Error;
 use rs_matter::im::subscriptions::DEFAULT_MAX_SUBSCRIPTIONS;
-use rs_matter::im::ImStatusCode;
+use rs_matter::im::IMStatusCode;
 use rs_matter::im::{InteractionModel, InteractionModelState};
 use rs_matter::onboard::cac::{IcacGenerator, RcacGenerator};
 use rs_matter::onboard::noc::NocGenerator;
-use rs_matter::onboard::{CommissionOptions, CommissionResult, Commissioner};
+use rs_matter::onboard::{CommissionOptions, Commissioner};
 use rs_matter::persist::DummyKvBlobStore;
 use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
-use rs_matter::sc::ExchangeInitiator as _;
 use rs_matter::transport::exchange::Exchange;
-use rs_matter::transport::network::tcp::{TcpConfig, TcpNetwork, TcpNetworkBuffers};
+use rs_matter::transport::exchange::MatterBuffers;
+use rs_matter::transport::network::tcp::TcpNetwork;
 use rs_matter::transport::network::{Address, NoNetwork, SocketAddr, SocketAddrV6};
-use rs_matter::transport::session::{Session, SessionMode};
-use rs_matter::transport::MatterBuffers;
 use rs_matter::transport::{TransportPreference, MATTER_SOCKET_BIND_ADDR};
-use rs_matter::utils::futures::{join, select, select4, Coalesce, Either};
 use rs_matter::utils::init::InitMaybeUninit;
-use rs_matter::utils::timers::{Duration, Timer};
+use rs_matter::utils::select::Coalesce;
 use rs_matter::{clusters, devices, root_endpoint, Matter, MATTER_PORT};
 
 use socket2::{Domain, Protocol, Socket, Type};
@@ -97,7 +98,7 @@ const IM_TIMEOUT_SECS: u64 = 10;
 
 /// The device's data model state: a dummy (no-op) network store, default
 /// subscription count, no events.
-type DeviceDmState = InteractionModelState<DEFAULT_MAX_SUBSCRIPTIONS, 0>;
+type DeviceDmState = InteractionModelState<DummyNetworks, DEFAULT_MAX_SUBSCRIPTIONS, 0>;
 
 static DEVICE_MATTER: StaticCell<Matter> = StaticCell::new();
 static DEVICE_BUFFERS: StaticCell<MatterBuffers> = StaticCell::new();
@@ -126,22 +127,21 @@ const NODE: Node<'static> = Node {
 };
 
 fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
-    matter: &'a Matter<'a>,
     mut rand: impl Rng + Copy,
     on_off: &'a on_off::OnOffHandler<'a, OH, LH>,
 ) -> impl DataModel + 'a {
     (
         NODE,
         endpoints::EthSysHandlerBuilder::new()
-            .netif_diag(&SysNetifs)
-            .build(matter, rand)
+            .netif_diag(&UnixNetifs)
+            .build(rand)
             .chain(
                 |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
                 Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == 1 && c == TestOnOffDeviceLogic::CLUSTER.id,
-                Async(on_off::HandlerAdaptor(on_off)),
+                on_off::HandlerAsyncAdaptor(on_off),
             ),
     )
 }
@@ -150,7 +150,8 @@ fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
 ///
 /// Each invocation produces its own async function and `#[test]` entry point,
 /// so that the Rust compiler generates a **separate** future state-machine for
-/// each transport type, which keeps each future smaller.
+/// each transport type (keeping the future small enough for the default 2 MiB
+/// thread stack).
 macro_rules! commissioning_test {
     (
         test_name: $test_name:ident,
@@ -165,19 +166,13 @@ macro_rules! commissioning_test {
     ) => {
         #[test]
         fn $test_name() {
-            // In debug builds, the future barely fits the default 2 MiB
-            // test-thread stack, if at all.
-            std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
-                .spawn(|| {
-                    init_env_logger();
-                    futures_lite::future::block_on(async {
-                        $run_name().await.unwrap();
-                    });
-                })
-                .unwrap()
-                .join()
-                .unwrap();
+            let thread = std::thread::spawn(|| {
+                init_env_logger();
+                futures_lite::future::block_on(async {
+                    $run_name().await.unwrap();
+                });
+            });
+            thread.join().unwrap();
         }
 
         async fn $run_name() -> Result<(), Error> {
@@ -192,12 +187,11 @@ macro_rules! commissioning_test {
             let mut rand = device_crypto.rand()?;
 
             let device_buffers = $dev_buffers.uninit().init_with(MatterBuffers::init());
-            let device_state = $dev_subs.init(InteractionModelState::new());
+            let device_state = $dev_subs.init(InteractionModelState::new(DummyNetworks));
 
             let on_off_handler = on_off::OnOffHandler::new_standalone(
                 Dataver::new_rand(&mut rand),
                 1,
-                rs_matter::persist::VENDOR_KEYS_START + 0x10,
                 TestOnOffDeviceLogic::new(false),
             );
 
@@ -207,7 +201,7 @@ macro_rules! commissioning_test {
                 device_matter,
                 &device_crypto,
                 device_buffers,
-                data_model(device_matter, rand, &on_off_handler),
+                data_model(rand, &on_off_handler),
                 &device_kv,
                 device_state,
             );
@@ -246,9 +240,8 @@ macro_rules! commissioning_test {
             // (SO_REUSEPORT semantics + any system avahi-daemon). The mDNS
             // protocol code is covered by unit tests instead.
             let device_fut = async {
-                select4(
+                select3(
                     device_matter.run(&device_crypto, &device_net, &device_net, NoNetwork),
-                    device_net.run_transport(),
                     responder.run::<4, 4>(),
                     dm.run(),
                 )
@@ -257,18 +250,8 @@ macro_rules! commissioning_test {
             };
 
             let controller_fut = run_with_transport(
-                select(
-                    ctrl_matter.run(&ctrl_crypto, &ctrl_net, &ctrl_net, NoNetwork),
-                    ctrl_net.run_transport(),
-                )
-                .coalesce(),
-                run_controller_flow(
-                    ctrl_matter,
-                    &ctrl_crypto,
-                    device_matter,
-                    &device_crypto,
-                    $use_tcp,
-                ),
+                ctrl_matter.run(&ctrl_crypto, &ctrl_net, &ctrl_net, NoNetwork),
+                run_controller_flow(ctrl_matter, &ctrl_crypto, $use_tcp),
             );
 
             run_device_controller(device_fut, controller_fut).await
@@ -288,31 +271,6 @@ commissioning_test! {
     ctrl_transport: create_dual_stack_socket()?,
 }
 
-trait TransportRun {
-    async fn run_transport(&self) -> Result<(), Error>;
-}
-
-impl TransportRun for async_io::Async<UdpSocket> {
-    async fn run_transport(&self) -> Result<(), Error> {
-        core::future::pending().await
-    }
-}
-
-impl<
-        L: rs_matter::transport::network::tcp::TcpNetworkSockets,
-        const N: usize,
-        const SLOTS: usize,
-        const TX: usize,
-    > TransportRun for TcpNetwork<'_, L, N, SLOTS, TX>
-{
-    async fn run_transport(&self) -> Result<(), Error> {
-        self.run().await
-    }
-}
-
-static TCP_DEVICE_NET_BUFFERS: StaticCell<TcpNetworkBuffers> = StaticCell::new();
-static TCP_CTRL_NET_BUFFERS: StaticCell<TcpNetworkBuffers> = StaticCell::new();
-
 commissioning_test! {
     test_name: test_commissioning_onoff_cluster_tcp,
     run_name: run_test_tcp,
@@ -321,25 +279,17 @@ commissioning_test! {
     device_subscriptions: TCP_DEVICE_STATE,
     ctrl_matter: TCP_CTRL_MATTER,
     use_tcp: true,
-    device_transport: TcpNetwork::new(
+    device_transport: TcpNetwork::<8>::new(
         async_io::Async::<TcpListener>::bind(MATTER_SOCKET_BIND_ADDR)?,
-        TCP_DEVICE_NET_BUFFERS.uninit().init_with(TcpNetworkBuffers::init()),
-        &TcpConfig::new(),
-    )?,
-    ctrl_transport: TcpNetwork::new(
-        async_io::Async::<TcpListener>::bind(
-            SocketAddr::V6(SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
-        )?,
-        TCP_CTRL_NET_BUFFERS.uninit().init_with(TcpNetworkBuffers::init()),
-        &TcpConfig::new(),
-    )?,
+    ),
+    ctrl_transport: TcpNetwork::<8>::new(async_io::Async::<TcpListener>::bind(
+        SocketAddr::V6(SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+    )?),
 }
 
-async fn run_controller_flow<C: Crypto, D: Crypto>(
+async fn run_controller_flow<C: Crypto>(
     matter: &Matter<'_>,
     crypto: &C,
-    device_matter: &Matter<'_>,
-    device_crypto: &D,
     use_tcp: bool,
 ) -> Result<(), Error> {
     info!("=== Phase 1: Resolve device endpoint (mDNS skipped) ===");
@@ -347,7 +297,7 @@ async fn run_controller_flow<C: Crypto, D: Crypto>(
 
     info!("=== Phase 2: Commissioner — commission() (incl. PASE) + complete_via_case() ===");
     let (controller_fab_idx, device_node_id) =
-        test_commission(matter, crypto, peer_addr, None, use_tcp).await?;
+        test_commission(matter, crypto, peer_addr, use_tcp).await?;
 
     // Cherry on top: after `CommissioningComplete` the device has
     // committed our fabric, torn down PASE, and the only authenticated
@@ -358,66 +308,12 @@ async fn run_controller_flow<C: Crypto, D: Crypto>(
     info!("=== Phase 4: IM Operations over the CASE session ===");
     test_onoff_cluster(matter, controller_fab_idx, device_node_id).await?;
 
-    // Phase 5 - the device reboots and is commissioned again by the *same*
-    // controller, over a new PASE session. The device has lost the first one,
-    // which the controller expired once phase 2 was done.
-    //
-    // `test_commission` mints a fresh controller fabric, so the device simply
-    // gains a second fabric (no `AddNOC` conflict with the first).
-    info!("=== Phase 5: device reboots, then the same controller commissions it again ===");
-    device_matter.with_state(|state| state.sessions.remove_where(|_| true));
-    device_matter.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS, device_crypto, &())?;
-
-    test_commission(matter, crypto, peer_addr, None, use_tcp).await?;
-
-    info!("=== Phase 6: a stale CASE session to the node ID being assigned is dropped ===");
-    test_stale_case_is_dropped(
-        matter,
-        crypto,
-        device_matter,
-        device_crypto,
-        peer_addr,
-        use_tcp,
-    )
-    .await?;
-
-    info!("=== Phase 7: commission_over_pase() runs over the PASE session the caller opened ===");
-    test_open_pase_is_reused(
-        matter,
-        crypto,
-        device_matter,
-        device_crypto,
-        peer_addr,
-        use_tcp,
-    )
-    .await?;
-
-    info!("=== Phase 8: two initiates to a node without a session share one CASE handshake ===");
-    test_concurrent_initiates_share_case(
-        matter,
-        controller_fab_idx,
-        device_node_id,
-        peer_addr,
-        use_tcp,
-    )
-    .await?;
-
     info!("=== All commissioning test phases completed successfully! ===");
     Ok(())
 }
 
-const FABRIC_ID: u64 = 1;
-// chip-tool's conventional admin NodeID; matches the
-// CaseAdminSubject the device-side ACL is seeded with.
-const CONTROLLER_NODE_ID: u64 = 112233;
-// The single device this test commissions. Real callers pick
-// these from whatever NodeID allocation scheme they prefer.
-const DEVICE_NODE_ID: u64 = 112234;
-const ADMIN_VENDOR_ID: u16 = 0xFFF1;
-
-/// Drive both phases of the commissioner flow against the peer, over
-/// `pase_session_id` if given, else over a PASE session phase 1 establishes.
-/// Returns the
+/// Drive both phases of the commissioner flow against the peer that
+/// PASE was just negotiated with. Returns the
 /// `(controller_local_fab_idx, device_node_id)` needed to open
 /// post-commissioning CASE exchanges.
 ///
@@ -432,9 +328,17 @@ async fn test_commission<C: Crypto>(
     matter: &Matter<'_>,
     crypto: &C,
     peer_addr: Address,
-    pase_session_id: Option<u32>,
     use_tcp: bool,
 ) -> Result<(core::num::NonZeroU8, u64), Error> {
+    const FABRIC_ID: u64 = 1;
+    // chip-tool's conventional admin NodeID; matches the
+    // CaseAdminSubject the device-side ACL is seeded with.
+    const CONTROLLER_NODE_ID: u64 = 112233;
+    // The single device this test commissions. Real callers pick
+    // these from whatever NodeID allocation scheme they prefer.
+    const DEVICE_NODE_ID: u64 = 112234;
+    const ADMIN_VENDOR_ID: u16 = 0xFFF1;
+
     // ---- Offline CA chain: RCAC then ICAC; RCAC priv discarded ----
 
     let mut rcac_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
@@ -447,216 +351,6 @@ async fn test_commission<C: Crypto>(
         icac_gen.generate(crypto, rcac_priv.reference(), rcac, VALID_FOREVER)?;
     drop(rcac_priv);
 
-    // ---- NocGenerator: signs the controller NOC now, then the
-    //      device NOC during commissioning. The NOC serial is derived
-    //      from the NodeID internally. ----
-
-    let mut noc_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
-    let mut noc_generator = NocGenerator::create(icac_priv.reference(), rcac, icac, &mut noc_buf)?;
-
-    let controller_fab_idx =
-        install_controller_fabric(matter, crypto, &mut noc_generator, rcac, icac)?;
-
-    // Scratch buffer for Commissioner — used to stage the fabric's
-    // RCAC / ICAC bytes across the async on-wire calls. One
-    // `MAX_CERT_TLV_LEN` slot is enough; see `Commissioner::new`.
-    let mut commissioner_buf = [0u8; MAX_CERT_TLV_LEN];
-    let mut commissioner = Commissioner::new(
-        matter,
-        crypto,
-        controller_fab_idx,
-        &mut noc_generator,
-        &mut commissioner_buf,
-    )
-    .with_transport(transport(use_tcp));
-
-    let result = run_commissioner(
-        matter,
-        &mut commissioner,
-        peer_addr,
-        pase_session_id,
-        use_tcp,
-    )
-    .await?;
-
-    Ok((controller_fab_idx, result.device_node_id))
-}
-
-/// A CASE session to the node ID being assigned must not cost phase 2 an
-/// attempt.
-///
-/// NodeIDs get reused, so the controller can still hold a CASE session to the
-/// previous holder of the ID it is about to hand out. `Commissioner::commission`
-/// drops it up front; otherwise phase 2 resumes it and only learns it is dead by
-/// losing an attempt - fatal when given a single one, as here.
-///
-/// The device is reset *locally*: a `RemoveFabric` could close the session
-/// over the wire and let this pass without the fix. A device that merely lost
-/// the session ignores anything sent on it, so nothing else clears it - over
-/// UDP or TCP.
-async fn test_stale_case_is_dropped<C: Crypto, D: Crypto>(
-    matter: &Matter<'_>,
-    crypto: &C,
-    device_matter: &Matter<'_>,
-    device_crypto: &D,
-    peer_addr: Address,
-    use_tcp: bool,
-) -> Result<(), Error> {
-    // One controller fabric for both runs.
-    let mut rcac_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
-    let mut rcac_gen = RcacGenerator::new(&mut rcac_buf);
-    let (rcac_priv, rcac) = rcac_gen.generate(crypto, FABRIC_ID, VALID_FOREVER)?;
-
-    let mut icac_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
-    let mut icac_gen = IcacGenerator::new(&mut icac_buf);
-    let (icac_priv, icac) =
-        icac_gen.generate(crypto, rcac_priv.reference(), rcac, VALID_FOREVER)?;
-    drop(rcac_priv);
-
-    let mut noc_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
-    let mut noc_generator = NocGenerator::create(icac_priv.reference(), rcac, icac, &mut noc_buf)?;
-    let controller_fab_idx =
-        install_controller_fabric(matter, crypto, &mut noc_generator, rcac, icac)?;
-
-    let device = peer_addr.canonical();
-    let pase_to_device = move |sess: &Session| {
-        matches!(sess.get_session_mode(), SessionMode::Pase { .. })
-            && sess.get_peer_addr().canonical() == device
-    };
-
-    // Start both nodes clean.
-    matter.with_state(|state| state.sessions.remove_where(pase_to_device));
-    device_matter.with_state(|state| state.sessions.remove_where(|_| true));
-    device_matter.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS, device_crypto, &())?;
-
-    // First run: leaves a CASE session to `(controller_fab_idx, DEVICE_NODE_ID)`.
-    let mut commissioner_buf = [0u8; MAX_CERT_TLV_LEN];
-    let mut commissioner = Commissioner::new(
-        matter,
-        crypto,
-        controller_fab_idx,
-        &mut noc_generator,
-        &mut commissioner_buf,
-    )
-    .with_transport(transport(use_tcp));
-    let first = run_commissioner(matter, &mut commissioner, peer_addr, None, use_tcp).await?;
-
-    // Factory-reset the device without a word to the controller, whose CASE
-    // session to it is now stale.
-    device_matter.with_state(|state| state.sessions.remove_where(|_| true));
-    device_matter.with_state(|state| state.fabrics.remove(first.fabric_index))?;
-    device_matter.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS, device_crypto, &())?;
-
-    // Second run: same fabric and node ID, a single phase 2 attempt.
-    let mut commissioner_buf = [0u8; MAX_CERT_TLV_LEN];
-    let mut commissioner = Commissioner::new(
-        matter,
-        crypto,
-        controller_fab_idx,
-        &mut noc_generator,
-        &mut commissioner_buf,
-    )
-    .with_transport(transport(use_tcp))
-    .with_case_attempts(1);
-    run_commissioner(matter, &mut commissioner, peer_addr, None, use_tcp).await?;
-
-    Ok(())
-}
-
-/// `Commissioner::commission_over_pase` must run over a PASE session the caller
-/// established (e.g. to read the device first), not replace it: while a device
-/// holds a PASE session it accepts no other. `run_commissioner` checks that the
-/// session is used, and expired once phase 2 is done.
-async fn test_open_pase_is_reused<C: Crypto, D: Crypto>(
-    matter: &Matter<'_>,
-    crypto: &C,
-    device_matter: &Matter<'_>,
-    device_crypto: &D,
-    peer_addr: Address,
-    use_tcp: bool,
-) -> Result<(), Error> {
-    device_matter.with_state(|state| state.sessions.remove_where(|_| true));
-    device_matter.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS, device_crypto, &())?;
-
-    let pase_session_id =
-        Exchange::establish_pase(matter, crypto, peer_addr, TEST_PASSCODE).await?;
-
-    test_commission(matter, crypto, peer_addr, Some(pase_session_id), use_tcp).await?;
-
-    Ok(())
-}
-
-/// Two callers that initiate to a node without a session must share one CASE
-/// handshake, rather than run one each and leave two sessions to the node.
-async fn test_concurrent_initiates_share_case(
-    matter: &Matter<'_>,
-    fab_idx: core::num::NonZeroU8,
-    peer_node_id: u64,
-    peer_addr: Address,
-    use_tcp: bool,
-) -> Result<(), Error> {
-    let case_to_device = move |sess: &Session| {
-        matches!(sess.get_session_mode(), SessionMode::Case { .. })
-            && sess.get_local_fabric_idx() == fab_idx.get()
-            && sess.get_peer_node_id() == Some(peer_node_id)
-            && !sess.is_expired()
-    };
-
-    // Forget the session to the device, so that both calls find none.
-    matter.with_state(|state| state.sessions.remove_where(case_to_device));
-
-    let (Address::Udp(SocketAddr::V6(peer_sock)) | Address::Tcp(SocketAddr::V6(peer_sock))) =
-        peer_addr
-    else {
-        panic!("expected an IPv6 device address");
-    };
-
-    let mdns_table = [(peer_node_id, peer_sock)];
-    let mdns = stub_mdns_resolver_txt(matter, &mdns_table, if use_tcp { "6" } else { "" });
-
-    let initiate = || {
-        Exchange::initiate_with_transport(
-            matter,
-            test_only_crypto(),
-            fab_idx,
-            peer_node_id,
-            transport(use_tcp),
-        )
-    };
-
-    let (first, second) = match select(pin!(join(initiate(), initiate())), pin!(mdns)).await {
-        Either::First(exchanges) => exchanges,
-        Either::Second(_) => unreachable!("the stub resolver never returns"),
-    };
-
-    drop((first?, second?));
-
-    let sessions = matter.with_state(|state| {
-        state
-            .sessions
-            .iter()
-            .filter(|sess| case_to_device(sess))
-            .count()
-    });
-    assert_eq!(sessions, 1, "the two initiates ran a handshake each");
-
-    // The shared session works.
-    let vendor_name = read_vendor_name_with_timeout(matter, fab_idx, peer_node_id).await?;
-    assert_eq!(vendor_name, TEST_DEV_DET.vendor_name);
-
-    Ok(())
-}
-
-/// Mint the controller's own operational key and NOC (signed by
-/// `noc_generator`) plus the fabric IPK, and install the controller fabric.
-/// Returns its index.
-fn install_controller_fabric<C: Crypto>(
-    matter: &Matter<'_>,
-    crypto: &C,
-    noc_generator: &mut NocGenerator<'_>,
-    rcac: &[u8],
-    icac: &[u8],
-) -> Result<core::num::NonZeroU8, Error> {
     // ---- Controller operational keypair + CSR ----
 
     let controller_secret_key = crypto.generate_secret_key()?;
@@ -664,6 +358,13 @@ fn install_controller_fabric<C: Crypto>(
     let controller_csr = controller_secret_key.csr(&mut controller_csr_buf)?;
     let mut controller_secret_key_canon = CanonPkcSecretKey::new();
     controller_secret_key.write_canon(&mut controller_secret_key_canon)?;
+
+    // ---- NocGenerator: signs the controller NOC now, then the
+    //      device NOC during commissioning. The NOC serial is derived
+    //      from the NodeID internally. ----
+
+    let mut noc_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
+    let mut noc_generator = NocGenerator::create(icac_priv.reference(), rcac, icac, &mut noc_buf)?;
 
     let controller_noc = noc_generator.generate(
         crypto,
@@ -678,7 +379,7 @@ fn install_controller_fabric<C: Crypto>(
     crypto.rand()?.fill_bytes(ipk.access_mut());
 
     // ---- Install the controller's fabric in matter.state.fabrics ----
-    let fab_idx = matter.with_state(|state| {
+    let controller_fab_idx = matter.with_state(|state| {
         state
             .fabrics
             .add(
@@ -694,72 +395,51 @@ fn install_controller_fabric<C: Crypto>(
             .map(|f| f.fab_idx())
     })?;
 
-    Ok(fab_idx)
-}
+    // controller_noc slice was just copied into the fabric record;
+    // it's fine for the next noc_generator.generate() call to
+    // overwrite `noc_buf`.
 
-/// Phase 2 discovers the device and defaults to UDP, as the CHIP SDK's
-/// commissioner does. This test's TCP device listens on TCP *only*, so it has
-/// to ask for TCP explicitly - which also covers the `tcp_capable` veto path,
-/// since the stub resolver has to advertise TCP support for this to be allowed.
-fn transport(use_tcp: bool) -> TransportPreference {
-    if use_tcp {
+    // Scratch buffer for Commissioner — used to stage the fabric's
+    // RCAC / ICAC bytes across the async on-wire calls. One
+    // `MAX_CERT_TLV_LEN` slot is enough; see `Commissioner::new`.
+    let mut commissioner_buf = [0u8; MAX_CERT_TLV_LEN];
+    // Phase 2 discovers the device and defaults to UDP, as the CHIP SDK's
+    // commissioner does. This test's TCP device listens on TCP *only*, so it has
+    // to ask for TCP explicitly - which also covers the `tcp_capable` veto path,
+    // since the stub below has to advertise TCP support for this to be allowed.
+    let mut commissioner = Commissioner::new(
+        matter,
+        crypto,
+        controller_fab_idx,
+        &mut noc_generator,
+        &mut commissioner_buf,
+    )
+    .with_transport(if use_tcp {
         TransportPreference::LargePayload
     } else {
         TransportPreference::Mrp
-    }
-}
+    });
 
-/// Drive both phases of an already-built `Commissioner` against the device, over
-/// `pase_session_id` if given.
-async fn run_commissioner<C: Crypto>(
-    matter: &Matter<'_>,
-    commissioner: &mut Commissioner<'_, '_, C>,
-    peer_addr: Address,
-    pase_session_id: Option<u32>,
-    use_tcp: bool,
-) -> Result<CommissionResult, Error> {
     let opts = CommissionOptions {
         // Test DAC — system_tests / TEST_DEV_ATT.
         allow_test_attestation: true,
         ..CommissionOptions::default()
     };
 
-    // Phase 1 — establishes PASE (unless the caller did) then ArmFailSafe → ... → AddNOC.
-    let result = if let Some(pase_session_id) = pase_session_id {
-        let result = commissioner
-            .commission_over_pase(pase_session_id, &opts, DEVICE_NODE_ID, VALID_FOREVER, &())
-            .await?;
-        assert_eq!(result.pase_session_id, pase_session_id);
-        result
-    } else {
-        commissioner
-            .commission(
-                peer_addr,
-                TEST_PASSCODE,
-                &opts,
-                DEVICE_NODE_ID,
-                VALID_FOREVER,
-                &(),
-            )
-            .await?
-    };
+    // Phase 1 — establishes PASE (lazily on first step) then ArmFailSafe → ... → AddNOC.
+    let result = commissioner
+        .commission(
+            peer_addr,
+            TEST_PASSCODE,
+            &opts,
+            DEVICE_NODE_ID,
+            VALID_FOREVER,
+        )
+        .await?;
     info!(
         "commission() phase 1 ok: device_fabric_index={}, device_node_id=0x{:016x}",
         result.fabric_index, result.device_node_id,
     );
-
-    // The PASE session stays open for the steps that run over it before phase 2,
-    // like network commissioning.
-    let pase_open = || {
-        matter.with_state(|state| {
-            state.sessions.iter().any(|sess| {
-                sess.id() == result.pase_session_id
-                    && matches!(sess.get_session_mode(), SessionMode::Pase { .. })
-                    && !sess.is_expired()
-            })
-        })
-    };
-    assert!(pase_open(), "phase 1 closed the PASE session");
 
     // Phase 2 — operational discovery, then CASE against the device's
     // operational identity, then CommissioningComplete on the new session.
@@ -781,24 +461,17 @@ async fn run_commissioner<C: Crypto>(
     // against.
     let mdns = stub_mdns_resolver_txt(matter, &mdns_table, if use_tcp { "6" } else { "" });
 
-    match select(
-        pin!(commissioner.complete_via_case(&result, &())),
-        pin!(mdns),
-    )
-    .await
-    {
+    match select(pin!(commissioner.complete_via_case(&result)), pin!(mdns)).await {
         Either::First(r) => r?,
         Either::Second(_) => unreachable!("the stub resolver never returns"),
     }
 
-    assert!(!pase_open(), "phase 2 left the PASE session open");
-
     info!(
         "complete_via_case() ok: controller_fab_idx={}, discovery+CASE+CommissioningComplete done",
-        commissioner.fab_idx(),
+        controller_fab_idx,
     );
 
-    Ok(result)
+    Ok((controller_fab_idx, result.device_node_id))
 }
 
 // ============================================================================
@@ -926,21 +599,21 @@ async fn read_vendor_name(exchange: Exchange<'_>) -> Result<String, Error> {
     // `VendorName` is a *string* attribute, so its value (`Utf8Str<'_>`)
     // borrows the response buffer and can't be returned by value. The
     // codegen emits `<attr>_read_with(endpoint, f)` for non-scalar
-    // attributes: it reads, hands the borrowed `Result<Utf8Str, ImError>`
+    // attributes: it reads, hands the borrowed `Result<Utf8Str, Error>`
     // to `f` while the buffer is live, and returns the owned value `f`
     // produces — here, an owned `String`. (Scalar attributes like OnOff
     // use the by-value `<attr>_read` instead.)
-    Ok(exchange
+    exchange
         .basic_information()
         .vendor_name_read_with(0, |v| v.map(String::from))
-        .await??)
+        .await?
 }
 
 async fn invoke_toggle_with_timeout(
     matter: &Matter<'_>,
     fab_idx: core::num::NonZeroU8,
     peer_node_id: u64,
-) -> Result<ImStatusCode, Error> {
+) -> Result<IMStatusCode, Error> {
     let exchange = Exchange::initiate(matter, test_only_crypto(), fab_idx, peer_node_id).await?;
     debug!("Invoke exchange initiated: {}", exchange.id());
 
@@ -956,16 +629,16 @@ async fn invoke_toggle_with_timeout(
     }
 }
 
-async fn invoke_toggle(exchange: Exchange<'_>) -> Result<ImStatusCode, Error> {
+async fn invoke_toggle(exchange: Exchange<'_>) -> Result<IMStatusCode, Error> {
     use rs_matter::dm::clusters::app::on_off::OnOffClient;
 
     // `OnOff::Toggle` is an empty-request DefaultSuccess command —
     // `on_off_toggle` returns `Ok(())` on success and converts the
-    // IM status to an `Error` otherwise. The remaining `ImStatusCode`
+    // IM status to an `Error` otherwise. The remaining `IMStatusCode`
     // return type is preserved for the caller — on the happy path it
     // is always `Success`.
     exchange.on_off().toggle(1).await?;
-    Ok(ImStatusCode::Success)
+    Ok(IMStatusCode::Success)
 }
 
 // ============================================================================

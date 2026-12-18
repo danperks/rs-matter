@@ -78,7 +78,7 @@ The Simple Handler pattern works for all clusters, however, some clusters define
 
 ### Implementation
 
-1. Implement the cluster in `rs-matter-dm/src/clusters`, similar to the usage instructions in **A**.
+1. Implement the cluster in `rs-matter/src/dm/clusters`, similar to the usage instructions in **A**.
 
 ![Pattern B](assets/pattern_B.png)
 
@@ -133,70 +133,52 @@ _Fig 2: Representative UML diagram for Pattern B1_
 3. Instantiate the `<Cluster>Handler` struct with the `DeviceLogic` struct and chain it to the endpoint handler.
 
 ```rust
-use rs_matter::dm::clusters::app::fan_control::{
-    self, CurrentSpeed, FanControlHandler, FanControlHooks, FanModeSequenceEnum, FanSetting,
-    Feature,
-};
+use rs_matter::dm::clusters::fan_mode::{self, FanModeHandler, FanModeHooks, StepDirectionEnum};
 
 // Create device logic functionality
-struct FanDeviceLogic {
-    // Mock controller
-    fan_controller: FanController,
+struct FanModeDeviceLogic {
+	// Mock controller
+	fan_controller: FanController
 }
 
-impl FanDeviceLogic {
-    pub fn new() -> Self {
-        Self {
-            fan_controller: FanController::new(),
-        }
-    }
+impl FanModeDeviceLogic {
+	pub fn new() -> Self {
+		Self {
+			fan_controller: FanController::new(),
+		}
+	}
 }
 
 // Implement the Hooks trait
-impl FanControlHooks for FanDeviceLogic {
-    // Set the cluster configuration: the features, and the attributes and
-    // commands they add
-    const CLUSTER: rs_matter::dm::Cluster<'static> = fan_control::FULL_CLUSTER
-        .with_revision(6)
-        .with_features(Feature::MULTI_SPEED.bits() | Feature::AUTO.bits())
+impl FanModeHooks for FanModeDeviceLogic {
+	// Set the cluster configuration
+    const CLUSTER:crate::dm::Cluster<'static> = FanMode::FULL_CLUSTER
+        .with_revision(4)
         .with_attrs(with!(
             required;
-            fan_control::AttributeId::SpeedMax
-                | fan_control::AttributeId::SpeedSetting
-                | fan_control::AttributeId::SpeedCurrent
+            fan_mode::AttributeId::FanMode
+            | fan_mode::AttributeId::PercentSetting
+            // ...
         ))
-        .with_cmds(with!());
+        .with_cmds(with!(
+            fan_mode::CommandId::Step
+        ));
 
-    const FAN_MODE_SEQUENCE: FanModeSequenceEnum = FanModeSequenceEnum::OffLowMedHighAuto;
-    const SPEED_MAX: u8 = 3;
+	// Implement delegated logic
+	fn step(&self, direction: StepDirectionEnum, wrap: bool, lowest_off: bool) {
+		self.fan_controller.step(direction, wrap, lowest_off)
+	}
 
-    // Implement delegated logic: the handler keeps FanMode, PercentSetting and
-    // SpeedSetting consistent and persists them; the device only has to drive
-    // the fan and say what it is doing
-    fn set_fan(&self, setting: FanSetting) -> Result<(), ()> {
-        self.fan_controller.set(setting);
-        Ok(())
-    }
-
-    fn current_speed(&self) -> CurrentSpeed {
-        CurrentSpeed::Speed(self.fan_controller.speed())
-    }
-
-    // ...
+	// ...
 }
 
 fn main() {
-    // Instantiate application cluster: the handler persists the settings under
-    // the given KV key
-    let fan_handler = FanControlHandler::new(
-        Dataver::new_rand(rand),
-        1,
-        VENDOR_KEYS_START,
-        FanDeviceLogic::new(),
-    );
+	// Instantiate application cluster
+	let fan_mode_handler = FanModeHandler::new(FanModeDeviceLogic::new());
 
-    // Build endpoint handler similar to pattern B.
+	// Build endpoint handler similar to pattern B.
 }
+
 ```
 ## Pattern C: Coupled clusters
 
@@ -412,19 +394,14 @@ Blank entries indicate that an assessment has not yet been made to identify if t
 | TotalVolatileOrganicCompoundsConcentrationMeasurement | ✅ | ⚫ | ⚫ | ⚫ |    |       |
 | RadonConcentrationMeasurement                         | ✅ | ⚫ | ⚫ | ⚫ |    |       |
 | SmokeCoAlarm                                          | ✅ |    |    |    |    |       |
-| ElectricalEnergyMeasurement                           | ✅ | ⚫ | ✅ | ⚫ |    | import-only (`IMPE` with `CUME` and/or `PERE`); no export (`EXPE`) |
-| ElectricalPowerMeasurement                            | ✅ | ⚫ | ✅ | ⚫ |    | `DC` or single-phase `AC`; no `Ranges`, `POLY`, `HARM` or `PWRQ` |
-|                                                       |    |    |    |    |    |       |
-| **Power Topology** Matter Core Specification          |    |    |    |    |    | defined by the Core spec, not the Application Cluster spec; listed here beside the two measurement clusters it describes |
-| PowerTopology                                         | ✅ | ✅ | ⚫ | ⚫ |    | `NODE` topology only; `TREE` / `SET` (and `DYPF`) need endpoint enumeration |
 |                                                       |    |    |    |    |    |       |
 | **3. Lighting**                                       |    |    |    |    |    |       |
 | ColorControl                                          | ✅ |    |    |    |    |       |
 |                                                       |    |    |    |    |    |       |
 | **4. HVAC**                                           |    |    |    |    |    |       |
 | PumpConfigurationAndControl                           | ✅ |    |    |    |    |       |
-| Thermostat                                            | ✅ | ⚫ | ✅ | ⚫ |    | `HEAT`, `COOL` and `AUTO`, plus the optional `SetpointChangeSource`/`Amount`/`Timestamp`; events are served only if the consumer opts into `TEVT`, which is provisional; occupancy, schedules, presets and suggestions are not implemented |
-| FanControl                                            | ✅ | ⚫ | ✅ | ⚫ |    | all six features; `PercentSetting` is the source of truth, `FanMode` / `SpeedSetting` are derived per the spec's percent and speed rules; no Scenes integration |
+| Thermostat                                            | ✅ |    |    |    |    |       |
+| FanControl                                            | ✅ | ⚫ | ❌ | ⚫ |    |       |
 | ThermostatUserInterfaceConfiguration                  | ✅ |    |    |    |    |       |
 |                                                       |    |    |    |    |    |       |
 | **5. Closures**                                       |    |    |    |    |    |       |

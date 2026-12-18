@@ -19,7 +19,6 @@
 
 use rs_matter::transport::network::mdns::{DottedName, MdnsRemoteService};
 use rs_matter::transport::network::{IpAddr, MatterRemoteService, SocketAddrV6};
-use rs_matter::utils::storage::String;
 use rs_matter::Matter;
 use rs_matter::{crypto::Crypto, error::Error};
 
@@ -258,10 +257,8 @@ pub async fn stub_mdns_resolver_txt(
     table: &[(u64, SocketAddrV6)],
     tcp: &str,
 ) -> ! {
-    let responder = matter.transport().mdns_responder();
-
     loop {
-        let service = responder.wait_resolve_request().await;
+        let service = matter.transport().wait_mdns_resolve_request().await;
 
         let MatterRemoteService::Operational { node_id, .. } = &service else {
             continue;
@@ -271,7 +268,7 @@ pub async fn stub_mdns_resolver_txt(
             continue;
         };
 
-        let mut name = String::<128>::new();
+        let mut name = heapless::String::<128>::new();
         service.instance_name(&mut name);
 
         matter.transport().try_deposit_mdns_resolve(

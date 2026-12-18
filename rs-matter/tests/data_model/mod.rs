@@ -20,16 +20,9 @@ mod attribute_lists;
 mod attributes;
 mod aux_acl;
 mod commands;
-mod commissioning_window;
 mod events;
-mod fan_control;
-mod gen_diag;
 #[cfg(feature = "groups")]
 mod groups;
-mod grp_key_mgmt;
 mod long_reads;
 mod provisional;
-mod subscribe;
-mod thermostat;
 mod timed_requests;
-mod webrtc_prov;

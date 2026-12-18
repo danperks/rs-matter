@@ -24,14 +24,11 @@ use core::pin::pin;
 
 use std::collections::HashMap;
 
-use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
-use rs_matter::dm::devices::test::TEST_DEV_DET;
+use embassy_futures::select::{select, Either};
+use embassy_time::{Duration, Timer};
+
 use rs_matter::error::Error;
-use rs_matter::persist::{KvBlobStore, PersistError, PersistErrorCode};
-use rs_matter::transport::session::SessionMode;
-use rs_matter::utils::futures::{select, Either};
-use rs_matter::utils::timers::{Duration, Timer};
-use rs_matter::Matter;
+use rs_matter::persist::KvBlobStore;
 
 /// A simple in-memory multi-key [`KvBlobStore`] for tests.
 ///
@@ -53,73 +50,22 @@ impl MemKvBlobStore {
 }
 
 impl KvBlobStore for MemKvBlobStore {
-    fn load<'a>(&mut self, key: u16, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>, PersistError> {
-        let blobs = self.blobs.borrow();
-
-        let Some(v) = blobs.get(&key) else {
-            return Ok(None);
-        };
-
-        let dst = buf
-            .get_mut(..v.len())
-            .ok_or(PersistErrorCode::BufferTooSmall)?;
-        dst.copy_from_slice(v);
-
-        Ok(Some(dst))
+    fn load<'a>(&mut self, key: u16, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>, Error> {
+        Ok(self.blobs.borrow().get(&key).map(|v| {
+            buf[..v.len()].copy_from_slice(v);
+            &buf[..v.len()]
+        }))
     }
 
-    fn store(&mut self, key: u16, data: &[u8], _buf: &mut [u8]) -> Result<(), PersistError> {
+    fn store(&mut self, key: u16, data: &[u8], _buf: &mut [u8]) -> Result<(), Error> {
         self.blobs.borrow_mut().insert(key, data.to_vec());
         Ok(())
     }
 
-    fn remove(&mut self, key: u16, _buf: &mut [u8]) -> Result<(), PersistError> {
+    fn remove(&mut self, key: u16, _buf: &mut [u8]) -> Result<(), Error> {
         self.blobs.borrow_mut().remove(&key);
         Ok(())
     }
-}
-
-/// `TEST_DEV_DET` with distinctive MRP intervals, for a device whose
-/// advertised SAI / SII should be told apart from the controller's defaults.
-#[allow(unused)]
-pub const TEST_DEV_DET_MRP: BasicInfoConfig<'static> = BasicInfoConfig {
-    sai: Some(700),
-    sii: Some(9000),
-    ..TEST_DEV_DET
-};
-
-/// `TEST_DEV_DET` with other distinctive MRP intervals, for a controller whose
-/// advertised SAI / SII the device should end up with.
-#[allow(unused)]
-pub const TEST_CTL_DET_MRP: BasicInfoConfig<'static> = BasicInfoConfig {
-    sai: Some(650),
-    sii: Some(8000),
-    ..TEST_DEV_DET
-};
-
-/// The peer MRP parameters - `(active interval, idle interval, active
-/// threshold)`, in ms - of every secure (CASE / PASE) session `matter` holds.
-#[allow(unused)]
-pub fn secure_sessions_peer_mrp_params(matter: &Matter<'_>) -> Vec<(u32, u32, u16)> {
-    matter.with_state(|state| {
-        state
-            .sessions
-            .iter()
-            .filter(|sess| {
-                matches!(
-                    sess.get_session_mode(),
-                    SessionMode::Case { .. } | SessionMode::Pase { .. }
-                )
-            })
-            .map(|sess| {
-                (
-                    sess.get_peer_active_interval_ms(),
-                    sess.get_peer_idle_interval_ms(),
-                    sess.get_peer_active_threshold_ms(),
-                )
-            })
-            .collect()
-    })
 }
 
 /// Drives a device future and a controller future concurrently.

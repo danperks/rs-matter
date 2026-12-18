@@ -31,6 +31,8 @@ use core::pin::pin;
 
 use std::net::UdpSocket;
 
+use embassy_futures::select::select3;
+
 use async_signal::{Signal, Signals};
 
 use futures_lite::StreamExt;
@@ -46,24 +48,23 @@ use rs_matter::dm::clusters::net_comm::{
     NetCtl, NetCtlStatus, NetworkType, Networks, WirelessCreds,
 };
 use rs_matter::dm::clusters::thread_diag::{self, ThreadDiag};
-use rs_matter::dm::clusters::wifi_diag::WirelessDiag;
 use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_DET};
 use rs_matter::dm::devices::{DEV_TYPE_ON_OFF_LIGHT, DEV_TYPE_ROOT_NODE};
 use rs_matter::dm::endpoints;
-use rs_matter::dm::networks::thread::otbr::OtbrCtl;
 use rs_matter::dm::networks::wireless::{NetCtlState, NetCtlWithStatusImpl, ThreadNetworks};
-use rs_matter::dm::networks::{NetChangeNotif, SysNetifs};
+use rs_matter::dm::networks::SysNetifs;
 use rs_matter::dm::{Async, Cluster, DataModel, Dataver, Endpoint, Node};
 use rs_matter::error::{Error, ErrorCode};
-use rs_matter::im::{InteractionModel, InteractionModelState};
+use rs_matter::im::{InteractionModel, WirelessInteractionModelState};
 use rs_matter::pairing::qr::QrTextType;
 use rs_matter::pairing::DiscoveryCapabilities;
 use rs_matter::persist::{KvBlobStoreAccess, NETWORKS_KEY};
 use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
-use rs_matter::transport::MatterBuffers;
-use rs_matter::utils::futures::{select3, Coalesce};
+use rs_matter::transport::exchange::MatterBuffers;
+use rs_matter::transport::network::thread::otbr::OtbrCtl;
 use rs_matter::utils::init::InitMaybeUninit;
+use rs_matter::utils::select::Coalesce;
 use rs_matter::utils::zbus::Connection;
 use rs_matter::{clusters, devices, Matter};
 
@@ -89,8 +90,8 @@ const MAX_NETWORKS: usize = 3;
 
 static MATTER: StaticCell<Matter> = StaticCell::new();
 static BUFFERS: StaticCell<MatterBuffers> = StaticCell::new();
-static THREAD_STATE: StaticCell<InteractionModelState> = StaticCell::new();
-static THREAD_NETWORKS: StaticCell<ThreadNetworks<MAX_NETWORKS>> = StaticCell::new();
+static THREAD_STATE: StaticCell<WirelessInteractionModelState<ThreadNetworks<MAX_NETWORKS>>> =
+    StaticCell::new();
 
 fn main() -> Result<(), Error> {
     let thread = std::thread::Builder::new()
@@ -108,7 +109,7 @@ fn run() -> Result<(), Error> {
     // model does not depend on either.
     let matter = MATTER.uninit().init_with(Matter::init(
         &TEST_DEV_DET,
-        args::comm_overrides().into(),
+        args::comm_overrides(),
         &TEST_DEV_ATT,
         args::port_override(),
     ));
@@ -168,8 +169,9 @@ fn run() -> Result<(), Error> {
     .map_err(|_| ErrorCode::InvalidData)?;
 
     let seed = networks;
-    let state = THREAD_STATE.init(InteractionModelState::new());
-    let networks = THREAD_NETWORKS.init(ThreadNetworks::new());
+    let state = THREAD_STATE.init(WirelessInteractionModelState::new(ThreadNetworks::<
+        MAX_NETWORKS,
+    >::new()));
 
     let buffers = BUFFERS.uninit().init_with(MatterBuffers::init());
     let kv = matter.kv(args::file_kv_store());
@@ -184,7 +186,6 @@ fn run() -> Result<(), Error> {
     let on_off = on_off::OnOffHandler::new_standalone(
         Dataver::new_rand(&mut rand),
         1,
-        rs_matter::persist::VENDOR_KEYS_START + 0x10,
         TestOnOffDeviceLogic::new(true),
     );
 
@@ -200,12 +201,13 @@ fn run() -> Result<(), Error> {
     )
     .map_err(|_| ErrorCode::InvalidState)?;
 
-    let im = InteractionModel::new(
+    let im = InteractionModel::new_with_net_ctl(
         matter,
         &crypto,
         buffers,
-        data_model_thread(matter, rand, &on_off, networks, &net_ctl, &net_ctl),
+        data_model_thread(rand, &on_off, &net_ctl, &net_ctl),
         &kv,
+        &net_ctl,
         state,
     );
 
@@ -254,6 +256,7 @@ fn run() -> Result<(), Error> {
 /// The two `TxDirect/IndirectMaxRetryExpiryCount` attributes stay out (and
 /// unclaimed in the `.pics`): otbr's D-Bus marshaling of the MAC counters
 /// omits them.
+
 const THREAD_DIAG_CLUSTER: Cluster<'static> = thread_diag::FULL_CLUSTER
     .with_features(thread_diag::Feature::MAC_COUNTS.bits())
     .with_attrs(rs_matter::with!(
@@ -304,7 +307,7 @@ const NODE_THREAD: Node<'static> = Node {
             device_types: devices!(DEV_TYPE_ROOT_NODE),
             clusters: clusters!(
                 sys;
-                rs_matter::dm::clusters::net_comm::cluster(NetworkType::Thread),
+                NetworkType::Thread.cluster(),
                 THREAD_DIAG_CLUSTER,
             ),
             client_clusters: &[],
@@ -324,32 +327,30 @@ const NODE_THREAD: Node<'static> = Node {
 };
 
 fn data_model_thread<'a, OH: OnOffHooks, LH: LevelControlHooks, T>(
-    matter: &'a Matter<'a>,
     mut rand: impl Rng + Copy,
     on_off: &'a on_off::OnOffHandler<'a, OH, LH>,
-    networks: &'a mut ThreadNetworks<MAX_NETWORKS>,
     thread_diag: &'a dyn ThreadDiag,
     net_ctl: T,
 ) -> impl DataModel + 'a
 where
-    T: NetCtl + NetCtlStatus + WirelessDiag + NetChangeNotif + 'a,
+    T: NetCtl + NetCtlStatus + 'a,
 {
     (
         NODE_THREAD,
-        endpoints::ThreadSysHandlerBuilder::new(networks, net_ctl, thread_diag)
+        endpoints::ThreadSysHandlerBuilder::new(net_ctl, thread_diag)
             .netif_diag(&SysNetifs)
-            .build(matter, rand)
+            .build(rand)
             .chain(
                 |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
                 Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == 1 && c == groups::GroupsHandler::CLUSTER.id,
-                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter).adapt()),
+                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == 1 && c == TestOnOffDeviceLogic::CLUSTER.id,
-                Async(on_off::HandlerAdaptor(on_off)),
+                on_off::HandlerAsyncAdaptor(on_off),
             ),
     )
 }
@@ -369,7 +370,7 @@ where
             return Ok(());
         };
 
-        Ok(store.store(NETWORKS_KEY, &blob[..len], buf)?)
+        store.store(NETWORKS_KEY, &blob[..len], buf)
     })
 }
 

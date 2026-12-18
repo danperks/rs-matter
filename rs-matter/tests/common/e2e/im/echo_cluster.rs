@@ -26,9 +26,9 @@ use rs_matter::utils::storage::Vec;
 use strum::{EnumDiscriminants, FromRepr};
 
 use rs_matter::dm::{
-    Access, ArrayAttributeWrite, Attribute, Cluster, Command, Dataver, DmError, DmErrorCode, Event,
-    Handler, ImStatusCode, ImStatusErrorCode, InvokeContext, InvokeReply, MatchContext,
-    NonBlockingHandler, Quality, ReadContext, ReadReply, Reply, WriteContext,
+    Access, ArrayAttributeWrite, Attribute, Cluster, Command, Dataver, Event, Handler,
+    InvokeContext, InvokeReply, MatchContext, NonBlockingHandler, Quality, ReadContext, ReadReply,
+    Reply, WriteContext,
 };
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::tlv::{TLVArray, TLVElement, TLVTag, TLVWrite};
@@ -170,7 +170,7 @@ impl EchoHandler {
         }
     }
 
-    pub fn read(&self, ctx: impl ReadContext, reply: impl ReadReply) -> Result<(), DmError> {
+    pub fn read(&self, ctx: impl ReadContext, reply: impl ReadReply) -> Result<(), Error> {
         let attr = ctx.attr();
 
         if let Some(mut writer) = reply.with_dataver(self.data_ver.get())? {
@@ -178,10 +178,10 @@ impl EchoHandler {
                 CLUSTER.read(attr, writer)
             } else {
                 match attr.attr_id.try_into()? {
-                    Attributes::Att1 => writer.set(0x1234_u16)?,
-                    Attributes::Att2 => writer.set(0x5678_u16)?,
-                    Attributes::AttWrite => writer.set(ATTR_WRITE_DEFAULT_VALUE)?,
-                    Attributes::AttCustom => writer.set(ATTR_CUSTOM_VALUE)?,
+                    Attributes::Att1 => writer.set(0x1234_u16),
+                    Attributes::Att2 => writer.set(0x5678_u16),
+                    Attributes::AttWrite => writer.set(ATTR_WRITE_DEFAULT_VALUE),
+                    Attributes::AttCustom => writer.set(ATTR_CUSTOM_VALUE),
                     Attributes::AttWriteList => {
                         let tc_handle = TestChecker::get().unwrap();
                         let tc = tc_handle.lock().unwrap();
@@ -196,9 +196,10 @@ impl EchoHandler {
                             }
 
                             if let Some(Some(index)) = list_index.as_ref() {
-                                let data = tc.write_list.get(*index as usize).ok_or(
-                                    DmErrorCode::Status(ImStatusErrorCode::ConstraintError),
-                                )?;
+                                let data = tc
+                                    .write_list
+                                    .get(*index as usize)
+                                    .ok_or(ErrorCode::ConstraintError)?;
                                 tw.u16(&TLVTag::Anonymous, *data)?;
                             } else {
                                 for data in &tc.write_list {
@@ -211,18 +212,16 @@ impl EchoHandler {
                             }
                         }
 
-                        writer.complete()?
+                        writer.complete()
                     }
                 }
-
-                Ok(())
             }
         } else {
             Ok(())
         }
     }
 
-    pub fn write(&self, ctx: impl WriteContext) -> Result<(), DmError> {
+    pub fn write(&self, ctx: impl WriteContext) -> Result<(), Error> {
         let attr = ctx.attr();
         let data = ctx.data();
 
@@ -241,7 +240,7 @@ impl EchoHandler {
         Ok(())
     }
 
-    pub fn invoke(&self, ctx: impl InvokeContext, reply: impl InvokeReply) -> Result<(), DmError> {
+    pub fn invoke(&self, ctx: impl InvokeContext, reply: impl InvokeReply) -> Result<(), Error> {
         let cmd = ctx.cmd();
         let data = ctx.data();
 
@@ -257,11 +256,9 @@ impl EchoHandler {
                 // Echo = input * self.multiplier
                 writer.writer().u8(tag, a * self.multiplier)?;
 
-                writer.complete()?
+                writer.complete()
             }
         }
-
-        Ok(())
     }
 
     pub fn bump_dataver(&self, ctx: impl MatchContext) {
@@ -315,15 +312,15 @@ impl EchoHandler {
 }
 
 impl Handler for EchoHandler {
-    fn read(&self, ctx: impl ReadContext, reply: impl ReadReply) -> Result<(), DmError> {
+    fn read(&self, ctx: impl ReadContext, reply: impl ReadReply) -> Result<(), Error> {
         EchoHandler::read(self, ctx, reply)
     }
 
-    fn write(&self, ctx: impl WriteContext) -> Result<(), DmError> {
+    fn write(&self, ctx: impl WriteContext) -> Result<(), Error> {
         EchoHandler::write(self, ctx)
     }
 
-    fn invoke(&self, ctx: impl InvokeContext, reply: impl InvokeReply) -> Result<(), DmError> {
+    fn invoke(&self, ctx: impl InvokeContext, reply: impl InvokeReply) -> Result<(), Error> {
         EchoHandler::invoke(self, ctx, reply)
     }
 

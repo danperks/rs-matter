@@ -29,97 +29,9 @@ use idl::{cluster_content, globals, Idl, IdlGenerateContext, CSA_STANDARD_CLUSTE
 #[allow(unused_assignments)]
 mod idl;
 
-/// The syntax tree of the Matter IDL (see [`parse_idl`]).
-pub mod ast {
-    pub use crate::idl::parser::{
-        AccessPrivilege, ApiMaturity, Attribute, AttributeHandlingType, AttributeInstantiation,
-        Bitmap, Cluster, ClusterInstantiation, Command, ConstantAnnotation, ConstantEntry,
-        DataType, DefaultAttributeValue, DeviceType, Endpoint, Entities, Enum, Event,
-        EventPriority, Field, Idl, Struct, StructField, StructType,
-    };
-}
-
-/// Render a generated token stream as Rust source.
-///
-/// By default this uses a fast printer that only respects token spacing and
-/// adds line breaks and indentation around blocks and statements. It is
-/// several times faster than re-parsing the stream with `syn` and
-/// pretty-printing it with `prettyplease`, which matters because the
-/// generated code is ~30MB and the build script runs unoptimized in most
-/// downstream builds.
-///
-/// Set `RS_MATTER_CODEGEN_PRETTY=1` to get fully formatted output instead,
-/// e.g. when reading or diffing the generated code.
 fn format_tokens(tokens: proc_macro2::TokenStream) -> String {
-    if std::env::var_os("RS_MATTER_CODEGEN_PRETTY").is_some_and(|v| v == "1") {
-        let file = syn::parse2(tokens).expect("Generated code is not valid Rust");
-        return prettyplease::unparse(&file);
-    }
-
-    let mut out = String::new();
-    print_tokens(tokens, &mut out, 0, true);
-    out
-}
-
-/// Print `tokens` into `out`, one statement or item per line, indenting
-/// the contents of `{}` groups by one level.
-///
-/// `in_block` is true when the tokens are direct children of a `{}` group
-/// (or of the file), so that a `;` ends a line there but not inside `()`
-/// or `[]` (e.g. `[u8; 4]`).
-fn print_tokens(tokens: proc_macro2::TokenStream, out: &mut String, indent: usize, in_block: bool) {
-    use proc_macro2::{Delimiter, Spacing, TokenTree};
-
-    fn pad(out: &mut String, indent: usize) {
-        for _ in 0..indent {
-            out.push_str("    ");
-        }
-    }
-
-    for tt in tokens {
-        match tt {
-            TokenTree::Group(g) => match g.delimiter() {
-                Delimiter::Brace => {
-                    out.push_str("{\n");
-                    pad(out, indent + 1);
-                    print_tokens(g.stream(), out, indent + 1, true);
-                    out.push('\n');
-                    pad(out, indent);
-                    out.push_str("}\n");
-                    pad(out, indent);
-                }
-                Delimiter::Parenthesis => {
-                    out.push('(');
-                    print_tokens(g.stream(), out, indent, false);
-                    out.push_str(") ");
-                }
-                Delimiter::Bracket => {
-                    out.push('[');
-                    print_tokens(g.stream(), out, indent, false);
-                    out.push_str("] ");
-                }
-                Delimiter::None => {
-                    print_tokens(g.stream(), out, indent, in_block);
-                }
-            },
-            TokenTree::Punct(p) => {
-                let ch = p.as_char();
-                out.push(ch);
-                if ch == ';' && in_block {
-                    out.push('\n');
-                    pad(out, indent);
-                } else if p.spacing() == Spacing::Alone {
-                    // A `Joint` punct is immediately followed by the next
-                    // token (`::`, `->`, `'a`, ...); a space would split it.
-                    out.push(' ');
-                }
-            }
-            TokenTree::Ident(_) | TokenTree::Literal(_) => {
-                out.push_str(&tt.to_string());
-                out.push(' ');
-            }
-        }
-    }
+    let file = syn::parse2(tokens).expect("Generated code is not valid Rust");
+    prettyplease::unparse(&file)
 }
 
 /// Generate Rust code for all Matter clusters from the latest IDL specification.
@@ -132,7 +44,19 @@ fn print_tokens(tokens: proc_macro2::TokenStream, out: &mut String, indent: usiz
 /// the rs-matter crate (e.g. `"crate"` when called from rs-matter's own build.rs,
 /// or `"rs_matter"` when used by external crates).
 pub fn generate(rs_matter_crate: &str, dest_dir: &Path) {
-    let idl = parse_idl();
+    let idl_file = CSA_STANDARD_CLUSTERS_IDL_V1_6_0_0;
+
+    let idl = match Idl::parse(idl_file.into()) {
+        Ok(result) => result,
+        Err(e) => {
+            let span_bytes = &idl_file.as_bytes()[e.error_location.offset()..];
+            panic!(
+                "Parser failed with {:?}, at\n===\n{}\n===\n",
+                e,
+                String::from_utf8_lossy(&span_bytes[..span_bytes.len().min(256)])
+            );
+        }
+    };
 
     let context = IdlGenerateContext::new(rs_matter_crate);
 
@@ -178,22 +102,4 @@ pub fn generate(rs_matter_crate: &str, dest_dir: &Path) {
     }
 
     std::fs::write(dest_dir.join("clusters_generated.rs"), root).unwrap();
-}
-
-/// Parse the Matter IDL the clusters are generated from: for build scripts
-/// generating code of their own from it.
-pub fn parse_idl() -> Idl {
-    let idl_file = CSA_STANDARD_CLUSTERS_IDL_V1_6_0_0;
-
-    match Idl::parse(idl_file.into()) {
-        Ok(idl) => idl,
-        Err(e) => {
-            let span_bytes = &idl_file.as_bytes()[e.error_location.offset()..];
-            panic!(
-                "Parser failed with {:?}, at\n===\n{}\n===\n",
-                e,
-                String::from_utf8_lossy(&span_bytes[..span_bytes.len().min(256)])
-            );
-        }
-    }
 }

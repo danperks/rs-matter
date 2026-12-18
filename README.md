@@ -11,34 +11,16 @@
 
 Scales from bare-metal MCUs with 1MB flash and 256KB RAM to ARM embedded Linux and bigger iron!
 
-## Crates
-
-`rs-matter` is the crate to depend on. It re-exports the following crates, which hold the implementation,
-under a single set of paths and features:
-
-| Crate | Contents |
-|---|---|
-| `rs-matter-utils` | The error type, synchronization primitives, storage, timers, futures, I/O, in-place initialization |
-| `rs-matter-tlv` | The TLV encoding, and the `FromTLV` / `ToTLV` traits |
-| `rs-matter-crypto` | The crypto traits and backends, the group key derivation |
-| `rs-matter-cert` | Operational certificates and device attestation |
-| `rs-matter-pairing` | The manual pairing code, the QR code and the NFC payload |
-| `rs-matter-im-core` | The Interaction Model encoding |
-| `rs-matter-dm-core` | The Data Model types: metadata, handler traits, persistence traits |
-| `rs-matter-dm-clusters` | The cluster types, handler traits and clients generated from the Matter IDL |
-| `rs-matter-node-core` | What the node is built on: the fabrics, the ACL, the fail-safe, the basic information settings |
-| `rs-matter-transport` | The transport (exchanges, sessions, MRP, UDP, TCP, BTP, mDNS), the IM client |
-| `rs-matter-sc` | The Secure Channel protocol: PASE, CASE, Check-In |
-| `rs-matter-node` | `Matter`, which puts the transport, the Secure Channel state and the state of the node together |
-| `rs-matter-bdx` | The Bulk Data Exchange protocol |
-| `rs-matter-im` | The Interaction Model engine |
-| `rs-matter-dm` | The cluster handlers and the root endpoint |
-| `rs-matter-respond` | The responders of the incoming exchanges |
-| `rs-matter-onboard` | The commissioner |
-| `rs-matter-stack` | The assembly of the node over a network driver |
-
-The split keeps the large generated code in a crate of its own, so that changes to the other crates are
-type-checked quickly. See [docs/crate-split-design.md](docs/crate-split-design.md) for the details.
+Rather than a shrink-wrapped solution, it is first and formeost - a **toolkit**.
+Users are free to consume all of the APIs, including the provided system clusters, or only pick up bits and pieces. As in:
+* ... switch on or off various bits via the available features, including sizing of basic `rs-matter` structures for small or big devices;
+* ... pluggable IP network implementation and BLE GATT peripheral/central implementation;
+* ... custom Exchange responders;
+* ... custom mDNS provider;
+* ... re-using the transport layer and Secure Channel, but implementing their own Interaction Model;
+* ... flexible polling of the `rs-matter` futures as e.g. separate tasks in their async executor of choice;
+* ... or just using the shrink-wrapped [`rs-matter-stack`](https://github.com/sysgrok/rs-matter-stack) arrangement and its down-stream crates;
+* ... and so on.
 
 ## I just want to run Matter on my MCU!
 
@@ -90,37 +72,32 @@ Also look at all [open issues](https://github.com/project-chip/rs-matter/issues)
   - Run locally during development: `cargo xtask itest`
   - Automated nightly CI execution
   - Iterative test enablement workflow for developers
-- **Fuzzing**: fuzz targets for the parsers, the transports and whole nodes, each run for a minute on every push and PR, and for ten minutes nightly; see [fuzz/README.md](fuzz/README.md)
 
 ## Nix support
 
-`rs-matter` ships a `flake.nix` providing two reproducible environments. Both pin `nixpkgs` and the
-Rust toolchain, so every machine and CI run gets the same versions. Requires nix with flakes enabled.
+`rs-matter` provides nix files for setting up reproducible shells on systems using the nix package manager.
+There are two different environments for different use-cases.
 
-#### Normal development
+#### `devenv.nix`
 
-```sh
-nix develop          # or `nix develop -c zsh` for your preferred shell
-```
+This is used for normal development of applications.
+To enter this shell, run `devenv shell` in the project root.
+You can optionally follow this with your preferred shell e.g. `devenv shell zsh`.
 
-#### Running `cargo xtask itest`
+This requires [devenv](https://devenv.sh/) to be installed on your system.
+For nix managed systems, add `pkgs.devenv` to `environment.systemPackages`.
 
-The integration tests set up `connectedhomeip`, which expects a standard Linux filesystem layout
-(FHS). The `fhs` output provides one:
+#### `shell.nix`
 
-```sh
-nix run .#fhs                             # interactive shell, then run cargo xtask itest
-nix run .#fhs -- -c 'cargo xtask itest'   # one-shot
-```
-
-#### Updating
-
-`flake.lock` pins `nixpkgs`; update it with `nix flake update`. The Rust version is set
-explicitly at the top of `flake.nix` - edit `rustVersion` there. Commit the result either way.
+This is for cases where tools expect a standard Linux filesystem layout (FHS).
+Use this shell when running `cargo xtask itest` (see testing topics below) as it sets up `connectedhomeip` which expects a FHS layout.
+To enter this shell, run `nix-shell` in the project root.
 
 ## How does it look like?
 
-See the [examples](examples). This is [`onoff_light`](examples/src/bin/onoff_light.rs), an On/Off Light over Ethernet:
+See the [examples](examples).
+
+Note that using the "Matter Stack" metaphor of [`rs-matter-stack`](https://github.com/ivmarkov/rs-matter-stack) / [`rs-matter-embassy`](https://github.com/ivmarkov/rs-matter-embassy) / [`esp-idf-matter`](https://github.com/ivmarkov/esp-idf-matter) results in less bootstrapping boilerplate.
 
 ```rust
 /*
@@ -140,222 +117,147 @@ See the [examples](examples). This is [`onoff_light`](examples/src/bin/onoff_lig
  *    limitations under the License.
  */
 
-//! An example Matter device that implements the On/Off Light cluster over Ethernet.
-//!
-//! Endpoint 1 also carries a `ModeSelect` instance as an *extra* cluster - the
-//! endpoint keeps On/Off Light as its single Application device type, since
-//! Core spec 9.2.1 allows only one per Simple endpoint and Mode Select
-//! (`0x0027`) is itself an application type. This mirrors CHIP's
-//! `all-clusters-app`, which likewise carries ModeSelect on its On/Off Light
-//! endpoint without declaring the Mode Select device type. It demonstrates the generic
-//! "pick one of N vendor-defined options" cluster: it chooses the light's
-//! pattern. Because the same endpoint hosts On/Off, it also demonstrates the
-//! `ON_OFF` (`DEPONOFF`) feature - switching the light on snaps the pattern
-//! back to `OnMode`, its power-on default.
+//! An example Matter accessory that implements a Speaker device over Ethernet.
+//! Demonstrates how to make use of the `LevelControl` and `OnOff` cluster handlers,
+//! and how to run a Matter device over Ethernet with mDNS discovery.
 
 use core::pin::pin;
 
-use log::info;
+use std::net::UdpSocket;
 
-use rand::rngs::StdRng;
+use embassy_futures::select::select4;
 
 use rand::Rng;
-
 use rs_matter::crypto::{default_crypto, Crypto};
-use rs_matter::dm::clusters::app::level_control::LevelControlHooks;
+use rs_matter::dm::clusters::app::level_control::{
+    self, test::TestLevelControlDeviceLogic, AttributeDefaults, LevelControlHandler,
+    LevelControlHooks, OptionsBitmap,
+};
 use rs_matter::dm::clusters::app::on_off::{
-    self, test::TestOnOffDeviceLogic, NoLevelControl, OnOffHooks,
+    self, test::TestOnOffDeviceLogic, OnOffHandler, OnOffHooks,
 };
 use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
-use rs_matter::dm::clusters::groups::{self, ClusterHandler as _};
-use rs_matter::dm::clusters::mode_select::{
-    self, Mode, ModeId, ModeSelectHandler, ModeSelectHooks, SemanticTag,
-};
 use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
-use rs_matter::dm::devices::DEV_TYPE_ON_OFF_LIGHT;
-use rs_matter::dm::endpoints::ROOT_ENDPOINT_ID;
-use rs_matter::dm::networks::SysNetifs;
-use rs_matter::dm::{Async, Cluster, DataModel, Dataver, EmptyHandler, Endpoint, Node};
-use rs_matter::error::Error;
-use rs_matter::persist::DirKvBlobStore;
-use rs_matter::tlv::Nullable;
-use rs_matter::utils::sync::blocking::Mutex;
-use rs_matter::{clusters, devices, root_endpoint, with, Matter};
-
+use rs_matter::dm::devices::DEV_TYPE_SMART_SPEAKER;
+use rs_matter::dm::endpoints;
 use rs_matter::dm::networks::eth::EthNetwork;
-use rs_matter::stack::eth::PreexistingEthernet;
-use rs_matter::stack::net::std::StdNetStack;
-use rs_matter::stack::MatterStack;
-use rs_matter::utils::init::InitMaybeUninit;
-
-use static_cell::StaticCell;
+use rs_matter::dm::networks::SysNetifs;
+use rs_matter::dm::{Async, DataModel, Dataver, Endpoint, Node};
+use rs_matter::error::Error;
+use rs_matter::im::{EthInteractionModelState, InteractionModel};
+use rs_matter::pairing::qr::QrTextType;
+use rs_matter::pairing::DiscoveryCapabilities;
+use rs_matter::persist::DirKvBlobStore;
+use rs_matter::respond::DefaultResponder;
+use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
+use rs_matter::tlv::Nullable;
+use rs_matter::transport::exchange::MatterBuffers;
+use rs_matter::transport::MATTER_SOCKET_BIND_ADDR;
+use rs_matter::utils::select::Coalesce;
+use rs_matter::{clusters, devices, root_endpoint, Matter, MATTER_PORT};
 
 #[path = "../common/mdns.rs"]
 mod mdns;
-
-/// The vendor ID whose namespace our semantic tags live in. `TEST_DEV_DET`
-/// commissions as vendor `0xFFF1` (the CSA test vendor).
-const TEST_VENDOR: u16 = 0xFFF1;
-
-/// Our own semantic tag values. Manufacturer specific tags live in
-/// `0x8000..=0xBFFF`; within that range the meaning is ours to define.
-const TAG_STEADY: u16 = 0x8000;
-const TAG_BLINK: u16 = 0x8001;
-const TAG_PULSE: u16 = 0x8002;
-
-/// The light patterns this device can be set to.
-///
-/// `ModeSelect` has no standard vocabulary for "light pattern", which is
-/// exactly when it is the right cluster to reach for: the purpose is carried
-/// by the `Description` string and the tags are ours. A Mode Base derived
-/// cluster would need a cluster ID the spec does not define for this.
-///
-/// Mode `4` is deliberately present because CHIP's `Test_TC_MOD_2_1` defaults
-/// its `NewMode` argument to 4.
-const LIGHT_PATTERNS: &[Mode] = &[
-    Mode::new(0, "Steady", &[SemanticTag::new(TEST_VENDOR, TAG_STEADY)]),
-    Mode::new(4, "Blink", &[SemanticTag::new(TEST_VENDOR, TAG_BLINK)]),
-    Mode::new(7, "Pulse", &[SemanticTag::new(TEST_VENDOR, TAG_PULSE)]),
-];
-
-/// Device logic behind the `ModeSelect` instance on endpoint 1.
-///
-/// The handler owns and persists `CurrentMode`, `StartUpMode` and `OnMode`;
-/// this logic would drive the LED from `change_to_mode`, and just logs.
-struct LightPatternLogic {
-    state: Mutex<LightPatternState>,
-}
-
-struct LightPatternState {
-    current: ModeId,
-}
-
-impl LightPatternLogic {
-    const fn new() -> Self {
-        Self {
-            state: Mutex::new(LightPatternState { current: 0 }),
-        }
-    }
-}
-
-impl ModeSelectHooks for LightPatternLogic {
-    // `StartUpMode` and `OnMode` are optional, and `OnMode` is what the
-    // `ON_OFF` feature adds - so both must be opted into explicitly.
-    const CLUSTER: Cluster<'static> = mode_select::FULL_CLUSTER
-        .with_features(mode_select::Feature::ON_OFF.bits())
-        .with_attrs(with!(
-            required;
-            mode_select::AttributeId::StartUpMode | mode_select::AttributeId::OnMode
-        ));
-
-    // Come up blinking after a power cycle...
-    const START_UP_MODE: Option<ModeId> = Some(4);
-
-    // ...but snap to steady whenever the light is switched on.
-    const ON_MODE: Option<ModeId> = Some(0);
-
-    fn description(&self) -> &str {
-        "Light pattern"
-    }
-
-    // Null: our tags are all manufacturer specific, so there is no standard
-    // namespace to point at.
-    fn standard_namespace(&self) -> Nullable<u16> {
-        Nullable::none()
-    }
-
-    fn supported_modes(&self) -> &[Mode<'_>] {
-        LIGHT_PATTERNS
-    }
-
-    fn change_to_mode(&self, mode: ModeId) -> Result<(), Error> {
-        info!("Light pattern -> {mode}");
-
-        // A real device drives its LED here; the handler owns and persists
-        // `CurrentMode`.
-        self.state.lock(|s| s.current = mode);
-
-        Ok(())
-    }
-}
-
-/// The bump allocator size of the stack, in bytes.
-///
-/// If it is not enough, the stack panics while it starts. The futures of an
-/// unoptimized build are much bigger than those of an optimized one.
-const BUMP_SIZE: usize = 32 * 1024;
-
-/// The stack is allocated statically to avoid program stack blowups.
-static MATTER_STACK: StaticCell<MatterStack<BUMP_SIZE, EthNetwork>> = StaticCell::new();
 
 fn main() -> Result<(), Error> {
     env_logger::init_from_env(
         env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
     );
 
-    let stack = MATTER_STACK.uninit().init_with(MatterStack::init(
-        &TEST_DEV_DET,
-        TEST_DEV_COMM,
-        &TEST_DEV_ATT,
-    ));
+    // Create the Matter object
+    let matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, MATTER_PORT);
 
     // Persistence
-    let mut store = DirKvBlobStore::new_default();
+    let store = DirKvBlobStore::new_default();
+
+    // Create the transport buffers
+    let buffers: MatterBuffers = MatterBuffers::new();
+
+    // Create the data model state (subscriptions, events, network store).
+    let mut state: EthInteractionModelState =
+        EthInteractionModelState::new(EthNetwork::new_default());
+
+    // Bind the KV access object (the KV scratch buffer lives in `Matter`).
+    let kv = matter.kv(store);
+
+    // Re-hydrate the `Matter` instance and the data model state (event-number epoch).
+    futures_lite::future::block_on(matter.load_persist(&kv))?;
+    futures_lite::future::block_on(state.load_persist(&kv))?;
 
     // Create the crypto instance
-    // `rand::rng()` is not `Send`
-    let crypto = default_crypto(rand::make_rng::<StdRng>(), DAC_PRIVKEY);
+    let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
 
     let mut rand = crypto.rand()?;
 
-    // Re-hydrate the persisted state. If the device is not commissioned yet, this also
-    // prints the QR text and code to the console and enables basic commissioning.
-    futures_lite::future::block_on(stack.startup(&crypto, &mut store))?;
-
-    // Bind the KV access object (the KV scratch buffer lives in `Matter`).
-    let kv = stack.kv(store);
-
-    // Our mode-select cluster, choosing the light's pattern
-    let mode_select_handler = ModeSelectHandler::new(
-        Dataver::new_rand(&mut rand),
-        rs_matter::persist::VENDOR_KEYS_START + 0x11,
-        LightPatternLogic::new(),
-    );
-
-    // Our on-off cluster, coupled to the mode-select one so that switching the
-    // light on applies `OnMode` (the ModeSelect `ON_OFF` feature). This is the
-    // long form of `new_standalone`, so the coupling can be attached before
-    // `init`.
-    let on_off_handler = on_off::OnOffHandler::<_, NoLevelControl>::new(
+    // OnOff cluster setup
+    let on_off_handler = on_off::OnOffHandler::new(
         Dataver::new_rand(&mut rand),
         1,
-        rs_matter::persist::VENDOR_KEYS_START + 0x10,
         TestOnOffDeviceLogic::new(true),
-    )
-    .with_on_mode_applier(&mode_select_handler);
+    );
 
-    on_off_handler.init(None);
+    // LevelControl cluster setup
+    let level_control_handler = LevelControlHandler::new(
+        Dataver::new_rand(&mut rand),
+        1,
+        TestLevelControlDeviceLogic::new(),
+        AttributeDefaults {
+            on_level: Nullable::some(42),
+            options: OptionsBitmap::EXECUTE_IF_OFF,
+            on_off_transition_time: 0,
+            on_transition_time: Nullable::none(),
+            off_transition_time: Nullable::none(),
+            default_move_rate: Nullable::none(),
+        },
+    );
 
-    // Run the stack, which adds the operational network clusters of endpoint 0 by itself
-    let matter = pin!(stack.run_eth(
-        PreexistingEthernet::new(
-            // The UDP sockets of the node
-            StdNetStack::new(),
-            // The network interfaces of the host
-            SysNetifs,
-            // No Ethernet diagnostics to report
-            &(),
-            mdns::create_mdns(),
-        ),
+    // Cluster wiring, validation and initialisation
+    on_off_handler.init(Some(&level_control_handler));
+    level_control_handler.init(Some(&on_off_handler));
+
+    // Create the Data Model instance
+    let im = InteractionModel::new(
+        &matter,
         &crypto,
-        data_model(stack.matter(), rand, &on_off_handler, &mode_select_handler),
-        kv,
-        // No user task to run
-        (),
-    ));
+        &buffers,
+        data_model(rand, &on_off_handler, &level_control_handler),
+        &kv,
+        &state,
+    );
+
+    // Create a default responder capable of handling up to 3 subscriptions
+    // All other subscription requests will be turned down with "resource exhausted"
+    let responder = DefaultResponder::new(&im);
+
+    // Run the responder with up to 4 handlers (i.e. 4 exchanges can be handled simultaneously)
+    // Clients trying to open more exchanges than the ones currently running will get "I'm busy, please try again later"
+    let mut respond = pin!(responder.run::<4, 4>());
+
+    // Run the background job of the data model
+    let mut im_job = pin!(im.run());
+
+    // Create the Matter UDP socket
+    let socket = async_io::Async::<UdpSocket>::bind(MATTER_SOCKET_BIND_ADDR)?;
+
+    // Run the Matter and mDNS transports
+    let mut mdns = pin!(mdns::run_mdns(&matter, &crypto));
+    let mut transport = pin!(matter.run(&crypto, &socket, &socket, &socket));
+
+    if !matter.is_commissioned() {
+        // If the device is not commissioned yet, print the QR text and code to the console
+        // and enable basic commissioning
+
+        matter.print_standard_qr_text(DiscoveryCapabilities::IP)?;
+        matter.print_standard_qr_code(QrTextType::Unicode, DiscoveryCapabilities::IP)?;
+
+        matter.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS, &crypto, &())?;
+    }
+
+    // Combine all async tasks in a single one
+    let all = select4(&mut transport, &mut mdns, &mut respond, &mut im_job).coalesce();
 
     // Run with a simple `block_on`. Any local executor would do.
-    futures_lite::future::block_on(matter)
+    futures_lite::future::block_on(all)
 }
 
 /// The Node meta-data describing our Matter device.
@@ -364,51 +266,39 @@ const NODE: Node<'static> = Node {
         root_endpoint!(eth),
         Endpoint::new(
             1,
-            devices!(DEV_TYPE_ON_OFF_LIGHT),
+            devices!(DEV_TYPE_SMART_SPEAKER),
             clusters!(
                 desc::DescHandler::CLUSTER,
-                groups::GroupsHandler::CLUSTER,
                 TestOnOffDeviceLogic::CLUSTER,
-                LightPatternLogic::CLUSTER
+                TestLevelControlDeviceLogic::CLUSTER
             ),
         ),
     ],
 };
 
 /// The Data Model handler + meta-data for our Matter device.
-/// The handler is the root endpoint 0 handler plus the on-off handler and its descriptor.
-fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks, MH: ModeSelectHooks>(
-    matter: &'a Matter<'a>,
+/// The handler is the root endpoint 0 handler plus the Speaker handler.
+fn data_model<'a, LH: LevelControlHooks, OH: OnOffHooks>(
     mut rand: impl Rng + Copy,
-    on_off: &'a on_off::OnOffHandler<'a, OH, LH>,
-    mode_select: &'a ModeSelectHandler<MH>,
+    on_off: &'a OnOffHandler<'a, OH, LH>,
+    level_control: &'a LevelControlHandler<'a, LH, OH>,
 ) -> impl DataModel + 'a {
     (
         NODE,
-        EmptyHandler
-            .chain(
-                |e, _| e == ROOT_ENDPOINT_ID,
-                Async(MatterStack::<0, EthNetwork>::root_handler(
-                    matter,
-                    &(),
-                    rand,
-                )),
-            )
+        endpoints::EthSysHandlerBuilder::new()
+            .netif_diag(&SysNetifs)
+            .build(rand)
             .chain(
                 |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
                 Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
-                |e, c| e == 1 && c == groups::GroupsHandler::CLUSTER.id,
-                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter).adapt()),
+                |e, c| e == 1 && c == TestLevelControlDeviceLogic::CLUSTER.id,
+                level_control::HandlerAsyncAdaptor(level_control),
             )
             .chain(
                 |e, c| e == 1 && c == TestOnOffDeviceLogic::CLUSTER.id,
-                Async(on_off::HandlerAdaptor(on_off)),
-            )
-            .chain(
-                |e, c| e == 1 && c == LightPatternLogic::CLUSTER.id,
-                Async(mode_select::HandlerAdaptor(mode_select)),
+                on_off::HandlerAsyncAdaptor(on_off),
             ),
     )
 }
@@ -430,7 +320,7 @@ These days mDNS is still a PITA especially on Windows, but not only.
 - Three well-supported ones - `avahi`, `resolve` and `builtin` -
 for production use-cases on embedded MCUs and embedded Linux;
 - ...as well as two legacy ones - `zeroconf` and `astro-dnssd` - which are kept around
-for compatibility with Windows and MacOSX; look inside `rs-matter-transport/src/network/mdns` for more details on those.
+for compatibility with Windows and MacOSX; look inside `rs-matter/rs-matter/src/transport/network/mdns` for more details on those.
 
 The TL;DR is, rather than building with `--features zeroconf` everywhere, you can try:
 - On Linux: all of the above, but `--features avahi` and `--features resolve` are your best bet in production;
@@ -458,13 +348,6 @@ cargo test -- --test-threads 1
 ```sh
 cargo xtask itest
 ```
-
-### Fuzz tests
-```sh
-cargo +nightly fuzz run node
-```
-
-[fuzz/README.md](fuzz/README.md) lists the targets and explains how to use their seeds.
 
 ## Test with `chip-tool`
 

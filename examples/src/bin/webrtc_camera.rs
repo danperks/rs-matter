@@ -78,6 +78,7 @@ use std::time::{Duration, Instant};
 use async_channel::{Receiver, Sender};
 use async_executor::LocalExecutor;
 use async_io::Async;
+use embassy_futures::select::{select, select4};
 
 use log::{info, warn};
 
@@ -104,22 +105,23 @@ use rs_matter::dm::clusters::decl::globals::{ICECandidateStruct, WebRTCEndReason
 use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::groups::{self, ClusterHandler as _};
 use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
-use rs_matter::dm::devices::DEV_TYPE_CAMERA;
 use rs_matter::dm::endpoints;
+use rs_matter::dm::networks::eth::EthNetwork;
 use rs_matter::dm::networks::unix::UnixNetifs;
+use rs_matter::dm::DeviceType;
 use rs_matter::dm::{DataModel, Dataver, Endpoint, Node};
 use rs_matter::error::Error;
-use rs_matter::im::{InteractionModel, InteractionModelState};
+use rs_matter::im::{EthInteractionModelState, InteractionModel};
 use rs_matter::pairing::qr::QrTextType;
 use rs_matter::pairing::DiscoveryCapabilities;
 use rs_matter::persist::DirKvBlobStore;
 use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
 use rs_matter::tlv::TLVArray;
-use rs_matter::transport::MatterBuffers;
+use rs_matter::transport::exchange::MatterBuffers;
 use rs_matter::transport::MATTER_SOCKET_BIND_ADDR;
-use rs_matter::utils::futures::{select, select4, Coalesce};
 use rs_matter::utils::init::InitMaybeUninit;
+use rs_matter::utils::select::Coalesce;
 use rs_matter::{clusters, devices, root_endpoint, Matter, MATTER_PORT};
 
 use static_cell::StaticCell;
@@ -136,8 +138,19 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 mod mdns;
 
 // ---------------------------------------------------------------------------
-// Handler sizing
+// Device type / handler sizing
 // ---------------------------------------------------------------------------
+
+/// Matter 1.5 "Camera" device type (0x0142, rev 1). Not exposed from
+/// `rs-matter`'s `devices` module yet, so defined inline.
+///
+/// Note: `0x0042` (which looks similar) is the Water Valve device type —
+/// using that ID makes controllers like SmartThings commission the node
+/// as a water valve.
+const DEV_TYPE_MATTER_CAMERA: DeviceType = DeviceType {
+    dtype: 0x0142,
+    drev: 1,
+};
 
 const N_SESSIONS: usize = 4;
 const SDP_LEN: usize = 8 * 1024;
@@ -145,15 +158,14 @@ const SDP_LEN: usize = 8 * 1024;
 // i.e. the full SDP plus TLV framing overhead.
 const OUT_LEN: usize = SDP_LEN + 1024;
 // Bounds for the per-invoke ICE candidate snapshot — `WebRtcProvHandler`
-// stack-allocates `Vec<String<CAND_LEN>, MAX_CAND>` for each
+// stack-allocates `Vec<heapless::String<CAND_LEN>, MAX_CAND>` for each
 // outbound `IceCandidates` invoke and hands a `&mut` sink view to the
 // hook. SDP candidate strings are typically <100 bytes; trickle rounds
 // rarely exceed a handful of candidates.
 const CAND_LEN: usize = 256;
 const MAX_CAND: usize = 16;
 
-type WebRtc =
-    WebRtcProvHandler<'static, Str0mHooks, N_SESSIONS, SDP_LEN, OUT_LEN, CAND_LEN, MAX_CAND>;
+type WebRtc = WebRtcProvHandler<Str0mHooks, N_SESSIONS, SDP_LEN, OUT_LEN, CAND_LEN, MAX_CAND>;
 
 /// Stream usages advertised by the `CameraAVStreamManagement` cluster, in
 /// priority order (highest priority first). `LiveView` is the only usage
@@ -399,8 +411,8 @@ struct Str0mInner {
     sessions: AllocMap<u16, SessionCtrl>,
 }
 
-/// Lives in a `StaticCell`, because the hooks embedded in the static
-/// `WebRtcProvHandler` borrow it.
+/// Lives in a `StaticCell`; both the hooks (embedded in `WebRtcProvHandler`)
+/// and the driver future hold a `&'static` borrow.
 struct Str0mShared {
     inner: RefCell<Str0mInner>,
     new_session_tx: Sender<NewSession>,
@@ -430,13 +442,13 @@ impl Str0mShared {
 
     /// Main async driver future. Joined into the top-level `select` and
     /// runs a `LocalExecutor` that owns one task per active session.
-    async fn drive(&self) -> Result<(), Error> {
-        let ex = LocalExecutor::new();
+    async fn drive(&'static self) -> Result<(), Error> {
+        let ex: LocalExecutor<'static> = LocalExecutor::new();
         let accept = async {
             while let Ok(new) = self.new_session_rx.recv().await {
                 let sid = new.id;
                 info!("webrtc_camera: spawning session driver for {sid}");
-                ex.spawn(session_loop(self, new)).detach();
+                ex.spawn(session_loop(new)).detach();
             }
         };
         ex.run(accept).await;
@@ -492,7 +504,7 @@ impl<K: Eq, V> AllocMap<K, V> {
 /// the `Async<UdpSocket>`, and the control receivers. Runs until
 /// `IceConnectionState::Disconnected` is observed, a shutdown is signalled
 /// via `EndSession`, or a fatal I/O / str0m error occurs.
-async fn session_loop(shared: &Str0mShared, session: NewSession) {
+async fn session_loop(session: NewSession) {
     let NewSession {
         id,
         mut rtc,
@@ -714,22 +726,15 @@ async fn session_loop(shared: &Str0mShared, session: NewSession) {
         }
     }
 
-    // The handler frees its session on `End` without calling `on_end_session`,
-    // so drop our entry here. If it is gone already, the session was ended by
-    // the controller or by fabric removal, and needs no `End`.
-    let ended_here = shared.inner.borrow_mut().sessions.remove(&id).is_some();
-
     // Notify the controller that we are tearing down.
-    if ended_here {
-        if let Err(e) = outbound_tx
-            .send(OutboundWork::End {
-                session_id: id,
-                reason: end_reason,
-            })
-            .await
-        {
-            warn!("webrtc_camera[{id}]: outbound End enqueue failed: {e}");
-        }
+    if let Err(e) = outbound_tx
+        .send(OutboundWork::End {
+            session_id: id,
+            reason: end_reason,
+        })
+        .await
+    {
+        warn!("webrtc_camera[{id}]: outbound End enqueue failed: {e}");
     }
     info!("webrtc_camera[{id}]: session driver exited ({end_reason:?})");
 }
@@ -1095,9 +1100,7 @@ impl WebRtcHooks for Str0mHooks {
 
 static MATTER: StaticCell<Matter> = StaticCell::new();
 static BUFFERS: StaticCell<MatterBuffers> = StaticCell::new();
-static TCP_BUFFERS: StaticCell<rs_matter::transport::network::tcp::TcpNetworkBuffers> =
-    StaticCell::new();
-static STATE: StaticCell<InteractionModelState> = StaticCell::new();
+static STATE: StaticCell<EthInteractionModelState> = StaticCell::new();
 static WEBRTC: StaticCell<WebRtc> = StaticCell::new();
 static CAM_AV: StaticCell<CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV>> =
     StaticCell::new();
@@ -1157,8 +1160,8 @@ fn main() -> Result<(), Error> {
 
     let buffers = BUFFERS.uninit().init_with(MatterBuffers::init());
 
-    // Create the data model state (subscriptions, events).
-    let state = STATE.init(InteractionModelState::new());
+    // Create the data model state (subscriptions, events, network store).
+    let state = STATE.init(EthInteractionModelState::new(EthNetwork::new_default()));
 
     // Bind the KV access object (the KV scratch buffer lives in `Matter`).
     let kv = matter.kv(store);
@@ -1211,7 +1214,6 @@ fn main() -> Result<(), Error> {
     let shared: &'static Str0mShared = SHARED.init(Str0mShared::new(frames, fps));
     let webrtc = WEBRTC.init(WebRtcProvHandler::new(
         Dataver::new_rand(&mut rand),
-        matter,
         1,
         Str0mHooks { shared },
     ));
@@ -1295,7 +1297,7 @@ fn main() -> Result<(), Error> {
         matter,
         &crypto,
         buffers,
-        data_model(matter, rand, webrtc, cam_av, cam_av_settings, zone_mgmt),
+        data_model(rand, webrtc, cam_av, cam_av_settings, zone_mgmt),
         &kv,
         state,
     );
@@ -1312,22 +1314,11 @@ fn main() -> Result<(), Error> {
 
     // WebRTC ICE / STUN / DTLS messages routed over Matter can easily
     // exceed Matter's UDP MRU (~1200 B post-PASE); attach a TCP transport
-    // and publish live TCP capability on `Transport` so the controller can
-    // fall back to TCP for large payloads.
+    // so the controller can fall back to TCP for large payloads. The
+    // `tcp_supported: true` flag in `BASIC_INFO` advertises this via
+    // mDNS (`T=1`).
     let tcp_socket = Async::<TcpListener>::bind(MATTER_SOCKET_BIND_ADDR)?;
-    let tcp_buffers = TCP_BUFFERS
-        .uninit()
-        .init_with(rs_matter::transport::network::tcp::TcpNetworkBuffers::init());
-    let tcp = rs_matter::transport::network::tcp::TcpNetwork::new(
-        tcp_socket,
-        tcp_buffers,
-        &rs_matter::transport::network::tcp::TcpConfig::new(),
-    )?;
-    matter.transport().set_tcp_capability(
-        rs_matter::transport::network::tcp::TcpCapability::ClientAndServer(
-            rs_matter::transport::MAX_RX_BUF_SIZE as u32,
-        ),
-    );
+    let tcp = rs_matter::transport::network::tcp::TcpNetwork::<8>::new(tcp_socket);
     info!(
         "TCP transport enabled, listening on {}",
         MATTER_SOCKET_BIND_ADDR
@@ -1342,11 +1333,7 @@ fn main() -> Result<(), Error> {
     };
 
     let mut mdns = pin!(mdns::run_mdns(matter, &crypto));
-    let mut transport = pin!(rs_matter::utils::futures::select(
-        matter.run(&crypto, &mut net_send, &mut net_recv, &mut net_multicast),
-        tcp.run(),
-    )
-    .coalesce());
+    let mut transport = pin!(matter.run(&crypto, &mut net_send, &mut net_recv, &mut net_multicast));
     let mut driver = pin!(shared.drive());
 
     if !matter.has_fabrics() {
@@ -1364,14 +1351,21 @@ fn main() -> Result<(), Error> {
 // Node + handler wiring
 // ---------------------------------------------------------------------------
 
-const BASIC_INFO: BasicInfoConfig<'static> = TEST_DEV_DET;
+/// Basic-info override: same as `TEST_DEV_DET` but advertises TCP support
+/// (`T=1` in the mDNS TXT record). Required because some WebRTC payloads
+/// (large ICE / STUN / DTLS messages) exceed Matter's UDP MRU and need to
+/// fall back to TCP.
+const BASIC_INFO: BasicInfoConfig<'static> = BasicInfoConfig {
+    tcp_supported: true,
+    ..TEST_DEV_DET
+};
 
 const NODE: Node<'static> = Node {
     endpoints: &[
         root_endpoint!(eth),
         Endpoint::new(
             1,
-            devices!(DEV_TYPE_CAMERA),
+            devices!(DEV_TYPE_MATTER_CAMERA),
             clusters!(
                 desc::DescHandler::CLUSTER,
                 groups::GroupsHandler::CLUSTER,
@@ -1385,7 +1379,6 @@ const NODE: Node<'static> = Node {
 };
 
 fn data_model<'a>(
-    matter: &'a Matter<'a>,
     mut rand: impl Rng + Copy,
     webrtc: &'a WebRtc,
     cam_av: &'a CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV>,
@@ -1400,7 +1393,7 @@ fn data_model<'a>(
         NODE,
         endpoints::EthSysHandlerBuilder::new()
             .netif_diag(&UnixNetifs)
-            .build(matter, rand)
+            .build(rand)
             .chain(
                 |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
                 rs_matter::dm::Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
@@ -1408,7 +1401,7 @@ fn data_model<'a>(
             .chain(
                 |e, c| e == 1 && c == groups::GroupsHandler::CLUSTER.id,
                 rs_matter::dm::Async(
-                    groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter).adapt(),
+                    groups::GroupsHandler::new(Dataver::new_rand(&mut rand)).adapt(),
                 ),
             )
             .chain(

@@ -22,24 +22,24 @@ mod common;
 
 use core::pin::pin;
 
+use embassy_futures::select::{select, Either};
+use embassy_time::{Duration, Timer};
 use log::info;
 
 use rs_matter::crypto::{test_only_crypto, Crypto};
-use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM};
+use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::error::Error;
 use rs_matter::respond::Responder;
 use rs_matter::sc::pase::{PaseInitiator, MAX_COMM_WINDOW_TIMEOUT_SECS};
 use rs_matter::sc::SecureChannel;
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::{Address, NoNetwork};
-use rs_matter::utils::futures::{select, Coalesce, Either};
-use rs_matter::utils::timers::{Duration, Timer};
 
+use rs_matter::utils::select::Coalesce;
 use rs_matter::Matter;
 
 use crate::common::{
     create_localhost_socket_pair, init_env_logger, run_device_controller, run_with_transport,
-    secure_sessions_peer_mrp_params, TEST_CTL_DET_MRP, TEST_DEV_DET_MRP,
 };
 
 /// Test that a full PASE handshake succeeds between two in-process Matter instances.
@@ -52,9 +52,9 @@ fn test_pase_handshake() {
     init_env_logger();
 
     futures_lite::future::block_on(async {
-        let device_matter = Matter::new(&TEST_DEV_DET_MRP, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
+        let device_matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
 
-        let controller_matter = Matter::new(&TEST_CTL_DET_MRP, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
+        let controller_matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
 
         let crypto = test_only_crypto();
 
@@ -67,7 +67,7 @@ fn test_pase_handshake() {
             .unwrap();
 
         // Device side: transport + SecureChannel responder
-        let sc = SecureChannel::new(&device_matter, &crypto, &());
+        let sc = SecureChannel::new(&crypto, &());
         let responder = Responder::new("device", sc, &device_matter, 0);
 
         let device_fut = async {
@@ -88,22 +88,6 @@ fn test_pase_handshake() {
         run_device_controller(device_fut, controller_fut)
             .await
             .unwrap();
-
-        // The PASE session paces the device by the SAI / SII it advertised in
-        // PBKDFParamResponse.
-        let params = secure_sessions_peer_mrp_params(&controller_matter);
-        assert_eq!(params.len(), 1);
-        for (sai, sii, _) in params {
-            assert_eq!((sai, sii), (700, 9000));
-        }
-
-        // ... and the device paces the controller by what it advertised in
-        // PBKDFParamRequest.
-        let params = secure_sessions_peer_mrp_params(&device_matter);
-        assert_eq!(params.len(), 1);
-        for (sai, sii, _) in params {
-            assert_eq!((sai, sii), (650, 8000));
-        }
     });
 }
 
@@ -114,14 +98,12 @@ async fn run_pase_handshake<C: Crypto>(
 ) -> Result<(), Error> {
     info!("Creating unsecured session and initiating PASE handshake...");
 
-    let exchange = Exchange::initiate_plaintext(matter.transport(), crypto, peer_addr).await?;
+    let exchange = Exchange::initiate_plaintext(matter, crypto, peer_addr).await?;
     info!("Exchange initiated: {}", exchange.id());
 
     info!("Starting PASE handshake...");
 
-    let mut pase_fut = pin!(PaseInitiator::perform(
-        matter, exchange, crypto, 20202021, None
-    ));
+    let mut pase_fut = pin!(PaseInitiator::perform(exchange, crypto, 20202021));
     let mut timeout = pin!(Timer::after(Duration::from_secs(30)));
 
     let result = match select(&mut pase_fut, &mut timeout).await {

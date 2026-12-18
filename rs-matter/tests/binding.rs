@@ -57,6 +57,9 @@ use core::pin::pin;
 
 use std::net::UdpSocket;
 
+use embassy_futures::select::{select, select3, Either};
+use embassy_time::{Duration, Timer};
+
 use log::info;
 
 use rand_core::Rng;
@@ -77,13 +80,14 @@ use rs_matter::dm::clusters::decl::group_key_management::{
 use rs_matter::dm::clusters::decl::groups::GroupsClient as _;
 use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::groups::{self, ClusterHandler as _, GroupsHandler};
+use rs_matter::dm::clusters::net_comm::DummyNetworks;
 use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::dm::devices::{DEV_TYPE_ON_OFF_LIGHT, DEV_TYPE_ON_OFF_LIGHT_SWITCH};
-use rs_matter::dm::networks::SysNetifs;
+use rs_matter::dm::networks::unix::UnixNetifs;
 use rs_matter::dm::{endpoints, Async, DataModel, Dataver, Endpoint, Node};
 use rs_matter::error::Error;
+use rs_matter::im::client::ImClient;
 use rs_matter::im::subscriptions::DEFAULT_MAX_SUBSCRIPTIONS;
-use rs_matter::im::ImClient;
 use rs_matter::im::{CmdDataTag, CmdPath, InteractionModel, InteractionModelState};
 use rs_matter::onboard::cac::{IcacGenerator, RcacGenerator};
 use rs_matter::onboard::noc::NocGenerator;
@@ -92,12 +96,11 @@ use rs_matter::persist::DummyKvBlobStore;
 use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::case::CaseInitiator;
 use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
-use rs_matter::sc::ExchangeInitiator as _;
 use rs_matter::tlv::{Nullable, OctetStr, TLVTag, TLVWrite};
-use rs_matter::transport::exchange::Exchange;
+use rs_matter::transport::exchange::{Exchange, MatterBuffers};
 use rs_matter::transport::network::{Address, NoNetwork, SocketAddr, SocketAddrV6};
-use rs_matter::transport::MatterBuffers;
 use rs_matter::utils::init::InitMaybeUninit;
+use rs_matter::utils::select::Coalesce;
 use rs_matter::{clusters, devices, root_endpoint, Matter, MATTER_PORT};
 
 // IM-client extension traits: `.on_off()` on `Exchange`, and the
@@ -106,8 +109,6 @@ use rs_matter::{clusters, devices, root_endpoint, Matter, MATTER_PORT};
 use rs_matter::dm::clusters::app::on_off::OnOffClient as _;
 use rs_matter::dm::clusters::decl::access_control::AccessControlAttrWrites as _;
 use rs_matter::dm::clusters::decl::binding::BindingAttrWrites as _;
-use rs_matter::utils::futures::{select, select3, Coalesce, Either};
-use rs_matter::utils::timers::{Duration, Instant, Timer};
 
 use static_cell::StaticCell;
 
@@ -156,7 +157,7 @@ const FLOW_TIMEOUT_SECS: u64 = 60;
 
 /// A device's data model state: a dummy (no-op) network store, default
 /// subscription count, no events.
-type DeviceDmState = InteractionModelState<DEFAULT_MAX_SUBSCRIPTIONS, 0>;
+type DeviceDmState = InteractionModelState<DummyNetworks, DEFAULT_MAX_SUBSCRIPTIONS, 0>;
 
 static A_MATTER: StaticCell<Matter> = StaticCell::new();
 static A_BUFFERS: StaticCell<MatterBuffers> = StaticCell::new();
@@ -183,15 +184,14 @@ const SWITCH_NODE: Node<'static> = Node {
 };
 
 fn switch_data_model<'a>(
-    matter: &'a Matter<'a>,
     mut rand: impl Rng + Copy,
     bindings: &'a Bindings<MAX_BINDINGS>,
 ) -> impl DataModel + 'a {
     (
         SWITCH_NODE,
         endpoints::EthSysHandlerBuilder::new()
-            .netif_diag(&SysNetifs)
-            .build(matter, rand)
+            .netif_diag(&UnixNetifs)
+            .build(rand)
             .chain(
                 |e, c| e == SWITCH_ENDPOINT && c == desc::DescHandler::CLUSTER.id,
                 Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
@@ -226,26 +226,25 @@ const LIGHT_NODE: Node<'static> = Node {
 };
 
 fn light_data_model<'a, OH: OnOffHooks>(
-    matter: &'a Matter<'a>,
     mut rand: impl Rng + Copy,
     on_off: &'a on_off::OnOffHandler<'a, OH, on_off::NoLevelControl>,
 ) -> impl DataModel + 'a {
     (
         LIGHT_NODE,
         endpoints::EthSysHandlerBuilder::new()
-            .netif_diag(&SysNetifs)
-            .build(matter, rand)
+            .netif_diag(&UnixNetifs)
+            .build(rand)
             .chain(
                 |e, c| e == LIGHT_ENDPOINT && c == desc::DescHandler::CLUSTER.id,
                 Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == LIGHT_ENDPOINT && c == groups::GroupsHandler::CLUSTER.id,
-                Async(GroupsHandler::new(Dataver::new_rand(&mut rand), matter).adapt()),
+                Async(GroupsHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == LIGHT_ENDPOINT && c == TestOnOffDeviceLogic::CLUSTER.id,
-                Async(on_off::HandlerAdaptor(on_off)),
+                on_off::HandlerAsyncAdaptor(on_off),
             ),
     )
 }
@@ -282,7 +281,7 @@ async fn run_test() -> Result<(), Error> {
     let a_crypto = test_only_crypto();
     let a_rand = a_crypto.rand()?;
     let a_buffers = A_BUFFERS.uninit().init_with(MatterBuffers::init());
-    let a_state = A_STATE.init(InteractionModelState::new());
+    let a_state = A_STATE.init(InteractionModelState::new(DummyNetworks));
     let a_kv = a_matter.kv(DummyKvBlobStore);
 
     let bindings = Bindings::<MAX_BINDINGS>::new();
@@ -291,7 +290,7 @@ async fn run_test() -> Result<(), Error> {
         a_matter,
         &a_crypto,
         a_buffers,
-        switch_data_model(a_matter, a_rand, &bindings),
+        switch_data_model(a_rand, &bindings),
         &a_kv,
         a_state,
     );
@@ -322,13 +321,12 @@ async fn run_test() -> Result<(), Error> {
     let b_crypto = test_only_crypto();
     let mut b_rand = b_crypto.rand()?;
     let b_buffers = B_BUFFERS.uninit().init_with(MatterBuffers::init());
-    let b_state = B_STATE.init(InteractionModelState::new());
+    let b_state = B_STATE.init(InteractionModelState::new(DummyNetworks));
     let b_kv = b_matter.kv(DummyKvBlobStore);
 
     let b_on_off = on_off::OnOffHandler::new_standalone(
         Dataver::new_rand(&mut b_rand),
         LIGHT_ENDPOINT,
-        rs_matter::persist::VENDOR_KEYS_START + 0x10,
         TestOnOffDeviceLogic::new(false),
     );
 
@@ -336,7 +334,7 @@ async fn run_test() -> Result<(), Error> {
         b_matter,
         &b_crypto,
         b_buffers,
-        light_data_model(b_matter, b_rand, &b_on_off),
+        light_data_model(b_rand, &b_on_off),
         &b_kv,
         b_state,
     );
@@ -461,13 +459,13 @@ async fn run_flow<C: Crypto, AC: Crypto>(
     info!("=== Phase 9: Verify the light toggled via the group message ===");
     // The groupcast Toggle flips the (currently ON) light OFF. Poll: the
     // multicast delivery is asynchronous to the (fire-and-forget) send.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = embassy_time::Instant::now() + Duration::from_secs(10);
     loop {
         if !read_light_on_off(ctrl_matter, ctrl_crypto, ctrl_fab_idx).await? {
             break;
         }
 
-        if Instant::now() > deadline {
+        if embassy_time::Instant::now() > deadline {
             panic!("light did not toggle OFF on the groupcast Toggle");
         }
 
@@ -532,7 +530,7 @@ async fn provision_group_keys<C: Crypto>(
         let status = status?;
         assert_eq!(
             status.status.status,
-            rs_matter::im::ImStatusCode::Success,
+            rs_matter::im::IMStatusCode::Success,
             "GroupKeyMap write failed"
         );
     }
@@ -595,7 +593,7 @@ async fn write_switch_group_binding<C: Crypto>(
         let status = status?;
         assert_eq!(
             status.status.status,
-            rs_matter::im::ImStatusCode::Success,
+            rs_matter::im::IMStatusCode::Success,
             "Group binding write on the switch failed"
         );
     }
@@ -701,9 +699,9 @@ async fn commission_both<C: Crypto>(
             (addr_b, NODE_ID_B, "light-B"),
         ] {
             let result = commissioner
-                .commission(addr, TEST_PASSCODE, &opts, node_id, VALID_FOREVER, &())
+                .commission(addr, TEST_PASSCODE, &opts, node_id, VALID_FOREVER)
                 .await?;
-            commissioner.complete_via_case(&result, &()).await?;
+            commissioner.complete_via_case(&result).await?;
             info!(
                 "Commissioned {tag} as node 0x{:016x}",
                 result.device_node_id
@@ -800,7 +798,7 @@ async fn write_light_acl<C: Crypto>(
         let status = status?;
         assert_eq!(
             status.status.status,
-            rs_matter::im::ImStatusCode::Success,
+            rs_matter::im::IMStatusCode::Success,
             "ACL write on the light failed"
         );
     }
@@ -840,7 +838,7 @@ async fn write_switch_binding<C: Crypto>(
         let status = status?;
         assert_eq!(
             status.status.status,
-            rs_matter::im::ImStatusCode::Success,
+            rs_matter::im::IMStatusCode::Success,
             "Binding write on the switch failed"
         );
     }
@@ -925,17 +923,8 @@ async fn press_switch<C: Crypto>(
         );
 
         // CASE to the bound peer at its known address (no mDNS in this test).
-        let case_exchange =
-            Exchange::initiate_plaintext(a_matter.transport(), a_crypto, peer_addr).await?;
-        CaseInitiator::perform(
-            a_matter,
-            case_exchange,
-            a_crypto,
-            binding.fab_idx,
-            node,
-            None,
-        )
-        .await?;
+        let case_exchange = Exchange::initiate_plaintext(a_matter, a_crypto, peer_addr).await?;
+        CaseInitiator::perform(case_exchange, a_crypto, binding.fab_idx, node).await?;
 
         // The CASE session is now in A's session table; `initiate` reuses it.
         let exchange = Exchange::initiate(a_matter, a_crypto, binding.fab_idx, node).await?;

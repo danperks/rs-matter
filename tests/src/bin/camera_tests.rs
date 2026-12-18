@@ -32,6 +32,8 @@ use std::net::{TcpListener, UdpSocket};
 
 use async_signal::{Signal, Signals};
 
+use embassy_futures::select::select3;
+
 use futures_lite::StreamExt;
 
 use rand::Rng;
@@ -57,7 +59,7 @@ use rs_matter::dm::clusters::app::zone_mgmt::{
     HandlerAsyncAdaptor as ZoneMgmtAdaptor, ZoneMgmtConfig, ZoneMgmtHandler, ZoneMgmtHooks,
 };
 use rs_matter::dm::clusters::basic_info::{
-    BasicInfoConfig, PairingHintFlags, ProductAppearance, ProductColor, ProductFinish,
+    BasicInfoConfig, ColorEnum, PairingHintFlags, ProductAppearance, ProductFinishEnum,
 };
 use rs_matter::dm::clusters::decl::chime::{
     self as chime_decl, ChimeSoundStructArrayBuilder, ClusterHandler as ChimeClusterHandler,
@@ -69,25 +71,26 @@ use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::groups::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::power_source::{self, PowerSourceConfig, PowerSourceHandler};
 use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_DET};
-use rs_matter::dm::devices::{DEV_TYPE_CAMERA, DEV_TYPE_POWER_SOURCE, DEV_TYPE_ROOT_NODE};
+use rs_matter::dm::devices::{DEV_TYPE_POWER_SOURCE, DEV_TYPE_ROOT_NODE};
 use rs_matter::dm::endpoints;
+use rs_matter::dm::networks::eth::EthNetwork;
 use rs_matter::dm::networks::SysNetifs;
 use rs_matter::dm::{
-    ArrayAttributeRead, Async, DataModel, Dataver, Endpoint, InvokeContext, Node, ReadContext,
-    WriteContext,
+    ArrayAttributeRead, Async, DataModel, Dataver, DeviceType, Endpoint, InvokeContext, Node,
+    ReadContext, WriteContext,
 };
 use rs_matter::error::{Error, ErrorCode};
+use rs_matter::im::EthInteractionModelState;
 use rs_matter::im::FabricIndex;
 use rs_matter::im::InteractionModel;
-use rs_matter::im::InteractionModelState;
 use rs_matter::pairing::qr::QrTextType;
 use rs_matter::pairing::DiscoveryCapabilities;
 use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
 use rs_matter::tlv::{TLVArray, TLVBuilderParent};
-use rs_matter::transport::MatterBuffers;
-use rs_matter::utils::futures::{select3, Coalesce};
+use rs_matter::transport::exchange::MatterBuffers;
 use rs_matter::utils::init::InitMaybeUninit;
+use rs_matter::utils::select::Coalesce;
 use rs_matter::{clusters, devices, Matter};
 
 use static_cell::StaticCell;
@@ -100,6 +103,15 @@ mod args;
 
 #[path = "../common/logging.rs"]
 mod logging;
+
+// ---------------------------------------------------------------------------
+// Device type
+// ---------------------------------------------------------------------------
+
+const DEV_TYPE_MATTER_CAMERA: DeviceType = DeviceType {
+    dtype: 0x0142,
+    drev: 1,
+};
 
 // ---------------------------------------------------------------------------
 // CameraAvStream hooks – stub
@@ -294,15 +306,15 @@ impl ChimeClusterHandler for ChimeHandler {
         match builder {
             ArrayAttributeRead::ReadAll(b) => {
                 let item_b = b.push()?;
-                Ok(item_b.chime_id(0)?.name("Default")?.end()?.end()?)
+                item_b.chime_id(0)?.name("Default")?.end()?.end()
             }
             ArrayAttributeRead::ReadOne(idx, b) => {
                 if idx != 0 {
                     return Err(ErrorCode::ConstraintError.into());
                 }
-                Ok(b.chime_id(0)?.name("Default")?.end()?)
+                b.chime_id(0)?.name("Default")?.end()
             }
-            ArrayAttributeRead::ReadNone(b) => Ok(b.end()?),
+            ArrayAttributeRead::ReadNone(b) => b.end(),
         }
     }
 
@@ -358,8 +370,7 @@ const CAND_LEN: usize = 256;
 const MAX_CAND: usize = 16;
 
 type CamAv = CameraAvStreamHandler<'static, StubCamHooks, CAM_AV_NV, CAM_AV_NA>;
-type WebRtc =
-    WebRtcProvHandler<'static, StubWebRtcHooks, N_SESSIONS, SDP_LEN, OUT_LEN, CAND_LEN, MAX_CAND>;
+type WebRtc = WebRtcProvHandler<StubWebRtcHooks, N_SESSIONS, SDP_LEN, OUT_LEN, CAND_LEN, MAX_CAND>;
 
 // ---------------------------------------------------------------------------
 // Static storage
@@ -367,8 +378,6 @@ type WebRtc =
 
 static MATTER: StaticCell<Matter> = StaticCell::new();
 static BUFFERS: StaticCell<MatterBuffers> = StaticCell::new();
-static TCP_BUFFERS: StaticCell<rs_matter::transport::network::tcp::TcpNetworkBuffers> =
-    StaticCell::new();
 static WEBRTC: StaticCell<WebRtc> = StaticCell::new();
 static CAM_AV: StaticCell<CamAv> = StaticCell::new();
 static CAM_AV_SETTINGS: StaticCell<
@@ -388,16 +397,10 @@ fn main() -> Result<(), Error> {
 
     let matter = MATTER.uninit().init_with(Matter::init(
         &BASIC_INFO,
-        args::comm_overrides().into(),
+        args::comm_overrides(),
         &TEST_DEV_ATT,
         args::port_override(),
     ));
-
-    matter.transport().set_tcp_capability(
-        rs_matter::transport::network::tcp::TcpCapability::ServerOnly(
-            rs_matter::transport::MAX_RX_BUF_SIZE as u32,
-        ),
-    );
 
     // Dump the data model as JSON for `cargo xtask pics`, then exit.
     if args::dump_pics_json(matter, &NODE)? {
@@ -408,8 +411,8 @@ fn main() -> Result<(), Error> {
 
     let buffers = BUFFERS.uninit().init_with(MatterBuffers::init());
 
-    // Create the data model state (subscriptions, events).
-    let state: InteractionModelState = InteractionModelState::new();
+    // Create the data model state (subscriptions, events, network store).
+    let state: EthInteractionModelState = EthInteractionModelState::new(EthNetwork::new_default());
 
     // Bind the KV access object (the KV scratch buffer lives in `Matter`).
     let kv = matter.kv(store);
@@ -525,7 +528,6 @@ fn main() -> Result<(), Error> {
 
     let webrtc = WEBRTC.init(WebRtcProvHandler::new(
         Dataver::new_rand(&mut rand),
-        matter,
         1,
         StubWebRtcHooks { cam_av },
     ));
@@ -566,7 +568,6 @@ fn main() -> Result<(), Error> {
         &crypto,
         buffers,
         data_model(
-            matter,
             rand,
             webrtc,
             cam_av,
@@ -589,14 +590,7 @@ fn main() -> Result<(), Error> {
 
     let udp_socket = async_io::Async::<UdpSocket>::bind(args::bind_addr())?;
     let tcp_socket = async_io::Async::<TcpListener>::bind(args::bind_addr())?;
-    let tcp_buffers = TCP_BUFFERS
-        .uninit()
-        .init_with(rs_matter::transport::network::tcp::TcpNetworkBuffers::init());
-    let tcp = rs_matter::transport::network::tcp::TcpNetwork::new(
-        tcp_socket,
-        tcp_buffers,
-        &rs_matter::transport::network::tcp::TcpConfig::new(),
-    )?;
+    let tcp = rs_matter::transport::network::tcp::TcpNetwork::<8>::new(tcp_socket);
     let (mut net_send, mut net_recv, mut net_multicast) = {
         use rs_matter::transport::network::{Address, ChainedNetwork};
         let net_send = ChainedNetwork::new(|addr: &Address| addr.is_tcp(), &tcp, &udp_socket);
@@ -605,11 +599,7 @@ fn main() -> Result<(), Error> {
     };
 
     let mut mdns = pin!(mdns::run_mdns(matter, &crypto));
-    let mut transport = pin!(rs_matter::utils::futures::select(
-        matter.run(&crypto, &mut net_send, &mut net_recv, &mut net_multicast),
-        tcp.run(),
-    )
-    .coalesce());
+    let mut transport = pin!(matter.run(&crypto, &mut net_send, &mut net_recv, &mut net_multicast));
 
     matter.print_standard_qr_text(DiscoveryCapabilities::IP)?;
 
@@ -642,11 +632,12 @@ fn main() -> Result<(), Error> {
 
 const BASIC_INFO: BasicInfoConfig<'static> = BasicInfoConfig {
     product_appearance: ProductAppearance {
-        finish: ProductFinish::Satin,
-        color: Some(ProductColor::Purple),
+        finish: ProductFinishEnum::Satin,
+        color: Some(ColorEnum::Purple),
     },
-    device_type: Some(DEV_TYPE_CAMERA.dtype),
+    device_type: Some(DEV_TYPE_MATTER_CAMERA.dtype),
     pairing_hint: PairingHintFlags::PRESS_RESET_BUTTON,
+    tcp_supported: true,
     ..TEST_DEV_DET
 };
 
@@ -675,7 +666,7 @@ const NODE: Node<'static> = Node {
         },
         Endpoint::new(
             1,
-            devices!(DEV_TYPE_CAMERA),
+            devices!(DEV_TYPE_MATTER_CAMERA),
             clusters!(
                 desc::DescHandler::CLUSTER,
                 groups::GroupsHandler::CLUSTER,
@@ -694,9 +685,7 @@ const NODE: Node<'static> = Node {
 // Handler wiring
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn data_model<'a>(
-    matter: &'a Matter<'a>,
     mut rand: impl Rng + Copy,
     webrtc: &'a WebRtc,
     cam_av: &'a CamAv,
@@ -713,14 +702,14 @@ fn data_model<'a>(
         NODE,
         endpoints::EthSysHandlerBuilder::new()
             .netif_diag(&SysNetifs)
-            .build(matter, rand)
+            .build(rand)
             .chain(
                 |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
                 Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == 1 && c == groups::GroupsHandler::CLUSTER.id,
-                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter).adapt()),
+                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == 1 && c == CamAv::CLUSTER_VIDEO_AUDIO.id,

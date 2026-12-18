@@ -116,14 +116,14 @@ pub fn handler(
                 Ok(())
             }
 
-            fn run(&self, _ctx: impl #krate::dm::HandlerContext) -> impl core::future::Future<Output = Result<(), #krate::error::Error>> + #krate::utils::sync::MaybeSend {
+            fn run(&self, _ctx: impl #krate::dm::HandlerContext) -> impl core::future::Future<Output = Result<(), #krate::error::Error>> {
                 core::future::pending::<Result::<(), #krate::error::Error>>()
             }
         );
 
         quote!(
             #[doc = "The handler trait for the cluster."]
-            pub trait #handler_name: #krate::utils::sync::MaybeSendSync {
+            pub trait #handler_name {
                 #[doc = "The cluster-metadata corresponding to this handler trait."]
                 const CLUSTER: #krate::dm::Cluster<'static>;
 
@@ -205,18 +205,24 @@ pub fn handler_adaptor(
             match AttributeId::try_from(ctx.attr().attr_id)? {
                 #(#handler_adaptor_attribute_match)*
                 #[allow(unreachable_code)]
-                _ => {
-                    #krate::dm::log_attr_not_supported(ctx.attr());
+                other => {
+                    #[cfg(feature = "defmt")]
+                    #krate::reexport::defmt::error!("Attribute {:?} not supported", other);
+                    #[cfg(feature = "log")]
+                    #krate::reexport::log::error!("Attribute {:?} not supported", other);
 
-                    Err(#krate::dm::DmErrorCode::Status(#krate::im::ImStatusErrorCode::UnsupportedAttribute).into())
+                    Err(#krate::error::ErrorCode::AttributeNotFound.into())
                 }
             }
         )
     } else {
         quote!(
-            #krate::dm::log_attr_not_supported(ctx.attr());
+            #[cfg(feature = "defmt")]
+            #krate::reexport::defmt::error!("No cluster-specific attributes");
+            #[cfg(feature = "log")]
+            #krate::reexport::log::error!("No cluster-specific attributes");
 
-            Err(#krate::dm::DmErrorCode::Status(#krate::im::ImStatusErrorCode::UnsupportedAttribute).into())
+            Err(#krate::error::ErrorCode::AttributeNotFound.into())
         )
     };
 
@@ -224,18 +230,24 @@ pub fn handler_adaptor(
         quote!(
             match AttributeId::try_from(ctx.attr().attr_id)? {
                 #(#handler_adaptor_attribute_write_match)*
-                _ => {
-                    #krate::dm::log_attr_not_supported(ctx.attr());
+                other => {
+                    #[cfg(feature = "defmt")]
+                    #krate::reexport::defmt::error!("Attribute {:?} not supported", other);
+                    #[cfg(feature = "log")]
+                    #krate::reexport::log::error!("Attribute {:?} not supported", other);
 
-                    return Err(#krate::dm::DmErrorCode::Status(#krate::im::ImStatusErrorCode::UnsupportedAttribute).into());
+                    return Err(#krate::error::ErrorCode::AttributeNotFound.into());
                 }
             }
         )
     } else {
         quote!(
-            #krate::dm::log_attr_not_supported(ctx.attr());
+            #[cfg(feature = "defmt")]
+            #krate::reexport::defmt::error!("No cluster-specific attributes");
+            #[cfg(feature = "log")]
+            #krate::reexport::log::error!("No cluster-specific attributes");
 
-            return Err(#krate::dm::DmErrorCode::Status(#krate::im::ImStatusErrorCode::UnsupportedAttribute).into());
+            return Err(#krate::error::ErrorCode::AttributeNotFound.into());
         )
     };
 
@@ -243,18 +255,24 @@ pub fn handler_adaptor(
         quote!(
             match CommandId::try_from(ctx.cmd().cmd_id)? {
                 #(#handler_adaptor_command_match)*
-                _ => {
-                    #krate::dm::log_cmd_not_supported(ctx.cmd());
+                other => {
+                    #[cfg(feature = "defmt")]
+                    #krate::reexport::defmt::error!("Command {:?} not supported", other);
+                    #[cfg(feature = "log")]
+                    #krate::reexport::log::error!("Command {:?} not supported", other);
 
-                    return Err(#krate::dm::DmErrorCode::Status(#krate::im::ImStatusErrorCode::UnsupportedCommand).into());
+                    return Err(#krate::error::ErrorCode::CommandNotFound.into());
                 }
             }
         )
     } else {
         quote!(
-            #krate::dm::log_cmd_not_supported(ctx.cmd());
+            #[cfg(feature = "defmt")]
+            #krate::reexport::defmt::error!("No cluster-specific commands");
+            #[cfg(feature = "log")]
+            #krate::reexport::log::error!("No cluster-specific commands");
 
-            return Err(#krate::dm::DmErrorCode::Status(#krate::im::ImStatusErrorCode::UnsupportedCommand).into());
+            return Err(#krate::error::ErrorCode::CommandNotFound.into());
         )
     };
 
@@ -285,7 +303,7 @@ pub fn handler_adaptor(
                 &self,
                 ctx: impl #krate::dm::ReadContext,
                 reply: impl #krate::dm::ReadReply,
-            ) -> Result<(), #krate::dm::DmError> {
+            ) -> Result<(), #krate::error::Error> {
                 if let Some(mut writer) = reply.with_dataver(self.0.dataver())? {
                     if ctx.attr().is_system() {
                         ctx.attr().cluster(ctx.metadata(), |cluster| cluster.read(ctx.attr(), writer))
@@ -301,11 +319,11 @@ pub fn handler_adaptor(
             #pasync fn write(
                 &self,
                 ctx: impl #krate::dm::WriteContext,
-            ) -> Result<(), #krate::dm::DmError> {
+            ) -> Result<(), #krate::error::Error> {
                 ctx.attr().check_dataver(self.0.dataver())?;
 
                 if ctx.attr().is_system() {
-                    return Err(#krate::dm::DmErrorCode::Status(#krate::im::ImStatusErrorCode::InvalidAction).into())
+                    return Err(#krate::error::ErrorCode::InvalidAction.into())
                 }
 
                 #write_stream
@@ -318,7 +336,7 @@ pub fn handler_adaptor(
                 &self,
                 ctx: impl #krate::dm::InvokeContext,
                 reply: impl #krate::dm::InvokeReply,
-            ) -> Result<(), #krate::dm::DmError> {
+            ) -> Result<(), #krate::error::Error> {
                 #invoke_stream
 
                 Ok(())
@@ -428,7 +446,7 @@ fn handler_attribute(
         if !delegate && attr.field.is_optional {
             if asynch {
                 quote!(
-                    fn #attr_name<P: #krate::tlv::TLVBuilderParent>(&self, ctx: impl #krate::dm::ReadContext, builder: #attr_type) -> impl core::future::Future<Output = Result<P, #krate::error::Error>> + #krate::utils::sync::MaybeSend {
+                    fn #attr_name<P: #krate::tlv::TLVBuilderParent>(&self, ctx: impl #krate::dm::ReadContext, builder: #attr_type) -> impl core::future::Future<Output = Result<P, #krate::error::Error>> {
                         core::future::ready(Err(#krate::error::ErrorCode::AttributeNotFound.into()))
                     }
                 )
@@ -447,22 +465,21 @@ fn handler_attribute(
                     }
                 )
             } else {
-                let sig = quote!(
-                    fn #attr_name<P: #krate::tlv::TLVBuilderParent>(&self, ctx: impl #krate::dm::ReadContext, builder: #attr_type)
+                let stream = quote!(
+                    #pasync fn #attr_name<P: #krate::tlv::TLVBuilderParent>(&self, ctx: impl #krate::dm::ReadContext, builder: #attr_type) -> Result<P, #krate::error::Error>
                 );
-                let ret = quote!(Result<P, #krate::error::Error>);
 
                 if delegate {
-                    quote!(#pasync #sig -> #ret { T::#attr_name(self, ctx, builder)#sawait })
+                    quote!(#stream { T::#attr_name(self, ctx, builder)#sawait })
                 } else {
-                    declaration(asynch, sig, ret, krate)
+                    quote!(#stream;)
                 }
             }
         }
     } else if !delegate && attr.field.is_optional {
         if asynch {
             quote!(
-                fn #attr_name(&self, ctx: impl #krate::dm::ReadContext) -> impl core::future::Future<Output = Result<#attr_type, #krate::error::Error>> + #krate::utils::sync::MaybeSend {
+                fn #attr_name(&self, ctx: impl #krate::dm::ReadContext) -> impl core::future::Future<Output = Result<#attr_type, #krate::error::Error>> {
                     core::future::ready(Err(#krate::error::ErrorCode::AttributeNotFound.into()))
                 }
             )
@@ -481,15 +498,14 @@ fn handler_attribute(
                 }
             )
         } else {
-            let sig = quote!(
-                fn #attr_name(&self, ctx: impl #krate::dm::ReadContext)
+            let stream = quote!(
+                #pasync fn #attr_name(&self, ctx: impl #krate::dm::ReadContext) -> Result<#attr_type, #krate::error::Error>
             );
-            let ret = quote!(Result<#attr_type, #krate::error::Error>);
 
             if delegate {
-                quote!(#pasync #sig -> #ret { T::#attr_name(self, ctx)#sawait })
+                quote!(#stream { T::#attr_name(self, ctx)#sawait })
             } else {
-                declaration(asynch, sig, ret, krate)
+                quote!(#stream;)
             }
         }
     }
@@ -549,7 +565,7 @@ fn handler_attribute_write(
     if !delegate && attr.field.is_optional {
         if asynch {
             quote!(
-                fn #attr_name(&self, ctx: impl #krate::dm::WriteContext, value: #attr_type) -> impl core::future::Future<Output = Result<(), #krate::error::Error>> + #krate::utils::sync::MaybeSend {
+                fn #attr_name(&self, ctx: impl #krate::dm::WriteContext, value: #attr_type) -> impl core::future::Future<Output = Result<(), #krate::error::Error>> {
                     core::future::ready(Err(#krate::error::ErrorCode::AttributeNotFound.into()))
                 }
             )
@@ -568,15 +584,14 @@ fn handler_attribute_write(
                 }
             )
         } else {
-            let sig = quote!(
-                fn #attr_name(&self, ctx: impl #krate::dm::WriteContext, value: #attr_type)
+            let stream = quote!(
+                #pasync fn #attr_name(&self, ctx: impl #krate::dm::WriteContext, value: #attr_type) -> Result<(), #krate::error::Error>
             );
-            let ret = quote!(Result<(), #krate::error::Error>);
 
             if delegate {
-                quote!(#pasync #sig -> #ret { T::#attr_name(self, ctx, value)#sawait })
+                quote!(#stream { T::#attr_name(self, ctx, value)#sawait })
             } else {
-                declaration(asynch, sig, ret, krate)
+                quote!(#stream;)
             }
         }
     }
@@ -653,20 +668,19 @@ fn handler_command(
                         }
                     )
                 } else {
-                    let sig = quote!(
-                        fn #cmd_name<P: #krate::tlv::TLVBuilderParent>(
+                    let stream = quote!(
+                        #pasync fn #cmd_name<P: #krate::tlv::TLVBuilderParent>(
                             &self,
                             ctx: impl #krate::dm::InvokeContext,
                             request: #field_req,
                             response: #field_resp,
-                        )
+                        ) -> Result<P, #krate::error::Error>
                     );
-                    let ret = quote!(Result<P, #krate::error::Error>);
 
                     if delegate {
-                        quote!(#pasync #sig -> #ret { T::#cmd_name(self, ctx, request, response)#sawait })
+                        quote!(#stream { T::#cmd_name(self, ctx, request, response)#sawait })
                     } else {
-                        declaration(asynch, sig, ret, krate)
+                        quote!(#stream;)
                     }
                 }
             } else {
@@ -681,19 +695,18 @@ fn handler_command(
                         }
                     )
                 } else {
-                    let sig = quote!(
-                        fn #cmd_name(
+                    let stream = quote!(
+                        #pasync fn #cmd_name(
                             &self,
                             ctx: impl #krate::dm::InvokeContext,
                             request: #field_req,
-                        )
+                        ) -> Result<#field_resp, #krate::error::Error>
                     );
-                    let ret = quote!(Result<#field_resp, #krate::error::Error>);
 
                     if delegate {
-                        quote!(#pasync #sig -> #ret { T::#cmd_name(self, ctx, request)#sawait })
+                        quote!(#stream { T::#cmd_name(self, ctx, request)#sawait })
                     } else {
-                        declaration(asynch, sig, ret, krate)
+                        quote!(#stream;)
                     }
                 }
             }
@@ -709,19 +722,18 @@ fn handler_command(
                     }
                 )
             } else {
-                let sig = quote!(
-                    fn #cmd_name(
+                let stream = quote!(
+                    #pasync fn #cmd_name(
                         &self,
                         ctx: impl #krate::dm::InvokeContext,
                         request: #field_req,
-                    )
+                    ) -> Result<(), #krate::error::Error>
                 );
-                let ret = quote!(Result<(), #krate::error::Error>);
 
                 if delegate {
-                    quote!(#pasync #sig -> #ret { T::#cmd_name(self, ctx, request)#sawait })
+                    quote!(#stream { T::#cmd_name(self, ctx, request)#sawait })
                 } else {
-                    declaration(asynch, sig, ret, krate)
+                    quote!(#stream;)
                 }
             }
         }
@@ -738,19 +750,18 @@ fn handler_command(
                     }
                 )
             } else {
-                let sig = quote!(
-                    fn #cmd_name<P: #krate::tlv::TLVBuilderParent>(
+                let stream = quote!(
+                    #pasync fn #cmd_name<P: #krate::tlv::TLVBuilderParent>(
                         &self,
                         ctx: impl #krate::dm::InvokeContext,
                         response: #field_resp,
-                    )
+                    ) -> Result<P, #krate::error::Error>
                 );
-                let ret = quote!(Result<P, #krate::error::Error>);
 
                 if delegate {
-                    quote!(#pasync #sig -> #ret { T::#cmd_name(self, ctx, response)#sawait })
+                    quote!(#stream { T::#cmd_name(self, ctx, response)#sawait })
                 } else {
-                    declaration(asynch, sig, ret, krate)
+                    quote!(#stream;)
                 }
             }
         } else {
@@ -764,18 +775,17 @@ fn handler_command(
                     }
                 )
             } else {
-                let sig = quote!(
-                    fn #cmd_name(
+                let stream = quote!(
+                    #pasync fn #cmd_name(
                         &self,
                         ctx: impl #krate::dm::InvokeContext,
-                    )
+                    ) -> Result<#field_resp, #krate::error::Error>
                 );
-                let ret = quote!(Result<#field_resp, #krate::error::Error>);
 
                 if delegate {
-                    quote!(#pasync #sig -> #ret { T::#cmd_name(self, ctx)#sawait })
+                    quote!(#stream { T::#cmd_name(self, ctx)#sawait })
                 } else {
-                    declaration(asynch, sig, ret, krate)
+                    quote!(#stream;)
                 }
             }
         }
@@ -790,32 +800,19 @@ fn handler_command(
                 }
             )
         } else {
-            let sig = quote!(
-                fn #cmd_name(
+            let stream = quote!(
+                #pasync fn #cmd_name(
                     &self,
                     ctx: impl #krate::dm::InvokeContext,
-                )
+                ) -> Result<(), #krate::error::Error>
             );
-            let ret = quote!(Result<(), #krate::error::Error>);
 
             if delegate {
-                quote!(#pasync #sig -> #ret { T::#cmd_name(self, ctx)#sawait })
+                quote!(#stream { T::#cmd_name(self, ctx)#sawait })
             } else {
-                declaration(asynch, sig, ret, krate)
+                quote!(#stream;)
             }
         }
-    }
-}
-
-/// Return a token stream declaring a handler trait method with the provided signature and return type.
-///
-/// An async method returns a future that is `MaybeSend`, so that the adaptor can rely on it being
-/// `Send` when `rs-matter` is built with feature `send-sync`.
-fn declaration(asynch: bool, sig: TokenStream, ret: TokenStream, krate: &Ident) -> TokenStream {
-    if asynch {
-        quote!(#sig -> impl core::future::Future<Output = #ret> + #krate::utils::sync::MaybeSend;)
-    } else {
-        quote!(#sig -> #ret;)
     }
 }
 
@@ -854,15 +851,24 @@ fn handler_adaptor_attribute_match(
     );
 
     let attr_read_debug_build_start = quote!(
-        #krate::dm::log_build_start(&#attr_debug_id);
+        #[cfg(feature = "defmt")]
+        #krate::reexport::defmt::debug!("{:?} -> (build) +", #attr_debug_id);
+        #[cfg(feature = "log")]
+        #krate::reexport::log::debug!("{:?} -> (build) +", #attr_debug_id);
     );
 
     let attr_read_debug_build_end = quote!(
-        #krate::dm::log_build_end(&#attr_debug_id, &attr_read_result.as_ref().map(|_| ()));
+        #[cfg(feature = "defmt")]
+        #krate::reexport::defmt::debug!("{:?} -> {:?}", #attr_debug_id, attr_read_result.as_ref().map(|_| ()));
+        #[cfg(feature = "log")]
+        #krate::reexport::log::debug!("{:?} (end) -> {:?}", #attr_debug_id, attr_read_result.as_ref().map(|_| ()));
     );
 
     let attr_read_debug = quote!(
-        #krate::dm::log_result(&#attr_debug_id, &attr_read_result);
+        #[cfg(feature = "defmt")]
+        #krate::reexport::defmt::debug!("{:?} -> {:?}", #attr_debug_id, attr_read_result);
+        #[cfg(feature = "log")]
+        #krate::reexport::log::debug!("{:?} -> {:?}", #attr_debug_id, attr_read_result);
     );
 
     if builder {
@@ -887,7 +893,7 @@ fn handler_adaptor_attribute_match(
 
                     attr_read_result?;
 
-                    Ok(#krate::dm::Reply::complete(writer)?)
+                    #krate::dm::Reply::complete(writer)
                 }
             )
         } else {
@@ -907,7 +913,7 @@ fn handler_adaptor_attribute_match(
 
                     attr_read_result?;
 
-                    Ok(#krate::dm::Reply::complete(writer)?)
+                    #krate::dm::Reply::complete(writer)
                 }
             )
         }
@@ -918,7 +924,7 @@ fn handler_adaptor_attribute_match(
 
                 #attr_read_debug
 
-                Ok(#krate::dm::Reply::set(writer, attr_read_result?)?)
+                #krate::dm::Reply::set(writer, attr_read_result?)
             }
         )
     }
@@ -958,7 +964,10 @@ fn handler_adaptor_attribute_write_match(
     let sawait = if asynch { quote!(.await) } else { quote!() };
 
     let attr_write_debug = quote!(
-        #krate::dm::log_data_result(&#attr_debug_id, &attr_data, &attr_write_result);
+        #[cfg(feature = "defmt")]
+        #krate::reexport::defmt::debug!("{:?}({:?}) -> {:?}", #attr_debug_id, attr_data, attr_write_result);
+        #[cfg(feature = "log")]
+        #krate::reexport::log::debug!("{:?}({:?}) -> {:?}", #attr_debug_id, attr_data, attr_write_result);
     );
 
     if attr.field.field.data_type.is_list {
@@ -1011,23 +1020,38 @@ fn handler_adaptor_command_match(
     let sawait = if asynch { quote!(.await) } else { quote!() };
 
     let cmd_invoke_debug_build_start = quote!(
-        #krate::dm::log_data_build_start(&#cmd_debug_id, &cmd_data);
+        #[cfg(feature = "defmt")]
+        #krate::reexport::defmt::debug!("{:?}({:?}) -> (build) +", #cmd_debug_id, cmd_data);
+        #[cfg(feature = "log")]
+        #krate::reexport::log::debug!("{:?}({:?}) -> (build) +", #cmd_debug_id, cmd_data);
     );
 
     let cmd_invoke_debug_noarg_build_start = quote!(
-        #krate::dm::log_build_start(&#cmd_debug_id);
+        #[cfg(feature = "defmt")]
+        #krate::reexport::defmt::debug!("{:?} -> (build) +", #cmd_debug_id);
+        #[cfg(feature = "log")]
+        #krate::reexport::log::debug!("{:?} -> (build) +", #cmd_debug_id);
     );
 
     let cmd_invoke_debug_build_end = quote!(
-        #krate::dm::log_build_end(&#cmd_debug_id, &cmd_invoke_result.as_ref().map(|_| ()));
+        #[cfg(feature = "defmt")]
+        #krate::reexport::defmt::debug!("{:?} (end) -> {:?}", #cmd_debug_id, cmd_invoke_result.as_ref().map(|_| ()));
+        #[cfg(feature = "log")]
+        #krate::reexport::log::debug!("{:?} (end) -> {:?}", #cmd_debug_id, cmd_invoke_result.as_ref().map(|_| ()));
     );
 
     let cmd_invoke_debug = quote!(
-        #krate::dm::log_data_result(&#cmd_debug_id, &cmd_data, &cmd_invoke_result);
+        #[cfg(feature = "defmt")]
+        #krate::reexport::defmt::debug!("{:?}({:?}) -> {:?}", #cmd_debug_id, cmd_data, cmd_invoke_result);
+        #[cfg(feature = "log")]
+        #krate::reexport::log::debug!("{:?}({:?}) -> {:?}", #cmd_debug_id, cmd_data, cmd_invoke_result);
     );
 
     let cmd_invoke_debug_noarg = quote!(
-        #krate::dm::log_result(&#cmd_debug_id, &cmd_invoke_result);
+        #[cfg(feature = "defmt")]
+        #krate::reexport::defmt::debug!("{:?} -> {:?}", #cmd_debug_id, cmd_invoke_result);
+        #[cfg(feature = "log")]
+        #krate::reexport::log::debug!("{:?} -> {:?}", #cmd_debug_id, cmd_invoke_result);
     );
 
     let field_req = cmd.input.as_ref().map(|id| {
@@ -1284,7 +1308,7 @@ mod tests {
             &handler(false, false, cluster, &idl.globals, &context),
             &quote!(
                 #[doc = "The handler trait for the cluster."]
-                pub trait ClusterHandler: rs_matter_crate::utils::sync::MaybeSendSync {
+                pub trait ClusterHandler {
                     #[doc = "The cluster-metadata corresponding to this handler trait."]
                     const CLUSTER: rs_matter_crate::dm::Cluster<'static>;
                     fn dataver(&self) -> u32;
@@ -1300,7 +1324,7 @@ mod tests {
                         &self,
                         _ctx: impl rs_matter_crate::dm::HandlerContext,
                     ) -> impl core::future::Future<Output = Result<(), rs_matter_crate::error::Error>>
-                           + rs_matter_crate::utils::sync::MaybeSend {
+                    {
                         core::future::pending::<Result<(), rs_matter_crate::error::Error>>()
                     }
                     fn on_off(
@@ -1537,7 +1561,7 @@ mod tests {
                         &self,
                         ctx: impl rs_matter_crate::dm::ReadContext,
                         reply: impl rs_matter_crate::dm::ReadReply,
-                    ) -> Result<(), rs_matter_crate::dm::DmError> {
+                    ) -> Result<(), rs_matter_crate::error::Error> {
                         if let Some(mut writer) = reply.with_dataver(self.0.dataver())? {
                             if ctx.attr().is_system() {
                                 ctx.attr().cluster(ctx.metadata(), |cluster| {
@@ -1547,89 +1571,144 @@ mod tests {
                                 match AttributeId::try_from(ctx.attr().attr_id)? {
                                     AttributeId::OnOff => {
                                         let attr_read_result = self.0.on_off(&ctx);
-                                        rs_matter_crate::dm::log_result(
-                                            &MetadataDebug((
+                                        #[cfg(feature = "defmt")]
+                                        rs_matter_crate::reexport::defmt::debug!(
+                                            "{:?} -> {:?}",
+                                            MetadataDebug((
                                                 ctx.attr().endpoint_id,
                                                 self,
-                                                MetadataDebug((AttributeId::OnOff, false)),
+                                                MetadataDebug((AttributeId::OnOff, false))
                                             )),
-                                            &attr_read_result,
+                                            attr_read_result
                                         );
-                                        Ok(rs_matter_crate::dm::Reply::set(
-                                            writer,
-                                            attr_read_result?,
-                                        )?)
+                                        #[cfg(feature = "log")]
+                                        rs_matter_crate::reexport::log::debug!(
+                                            "{:?} -> {:?}",
+                                            MetadataDebug((
+                                                ctx.attr().endpoint_id,
+                                                self,
+                                                MetadataDebug((AttributeId::OnOff, false))
+                                            )),
+                                            attr_read_result
+                                        );
+                                        rs_matter_crate::dm::Reply::set(writer, attr_read_result?)
                                     }
                                     AttributeId::GlobalSceneControl => {
                                         let attr_read_result = self.0.global_scene_control(&ctx);
-                                        rs_matter_crate::dm::log_result(
-                                            &MetadataDebug((
+                                        #[cfg(feature = "defmt")]
+                                        rs_matter_crate::reexport::defmt::debug!(
+                                            "{:?} -> {:?}",
+                                            MetadataDebug((
                                                 ctx.attr().endpoint_id,
                                                 self,
                                                 MetadataDebug((
                                                     AttributeId::GlobalSceneControl,
-                                                    false,
-                                                )),
+                                                    false
+                                                ))
                                             )),
-                                            &attr_read_result,
+                                            attr_read_result
                                         );
-                                        Ok(rs_matter_crate::dm::Reply::set(
-                                            writer,
-                                            attr_read_result?,
-                                        )?)
+                                        #[cfg(feature = "log")]
+                                        rs_matter_crate::reexport::log::debug!(
+                                            "{:?} -> {:?}",
+                                            MetadataDebug((
+                                                ctx.attr().endpoint_id,
+                                                self,
+                                                MetadataDebug((
+                                                    AttributeId::GlobalSceneControl,
+                                                    false
+                                                ))
+                                            )),
+                                            attr_read_result
+                                        );
+                                        rs_matter_crate::dm::Reply::set(writer, attr_read_result?)
                                     }
                                     AttributeId::OnTime => {
                                         let attr_read_result = self.0.on_time(&ctx);
-                                        rs_matter_crate::dm::log_result(
-                                            &MetadataDebug((
+                                        #[cfg(feature = "defmt")]
+                                        rs_matter_crate::reexport::defmt::debug!(
+                                            "{:?} -> {:?}",
+                                            MetadataDebug((
                                                 ctx.attr().endpoint_id,
                                                 self,
-                                                MetadataDebug((AttributeId::OnTime, false)),
+                                                MetadataDebug((AttributeId::OnTime, false))
                                             )),
-                                            &attr_read_result,
+                                            attr_read_result
                                         );
-                                        Ok(rs_matter_crate::dm::Reply::set(
-                                            writer,
-                                            attr_read_result?,
-                                        )?)
+                                        #[cfg(feature = "log")]
+                                        rs_matter_crate::reexport::log::debug!(
+                                            "{:?} -> {:?}",
+                                            MetadataDebug((
+                                                ctx.attr().endpoint_id,
+                                                self,
+                                                MetadataDebug((AttributeId::OnTime, false))
+                                            )),
+                                            attr_read_result
+                                        );
+                                        rs_matter_crate::dm::Reply::set(writer, attr_read_result?)
                                     }
                                     AttributeId::OffWaitTime => {
                                         let attr_read_result = self.0.off_wait_time(&ctx);
-                                        rs_matter_crate::dm::log_result(
-                                            &MetadataDebug((
+                                        #[cfg(feature = "defmt")]
+                                        rs_matter_crate::reexport::defmt::debug!(
+                                            "{:?} -> {:?}",
+                                            MetadataDebug((
                                                 ctx.attr().endpoint_id,
                                                 self,
-                                                MetadataDebug((AttributeId::OffWaitTime, false)),
+                                                MetadataDebug((AttributeId::OffWaitTime, false))
                                             )),
-                                            &attr_read_result,
+                                            attr_read_result
                                         );
-                                        Ok(rs_matter_crate::dm::Reply::set(
-                                            writer,
-                                            attr_read_result?,
-                                        )?)
+                                        #[cfg(feature = "log")]
+                                        rs_matter_crate::reexport::log::debug!(
+                                            "{:?} -> {:?}",
+                                            MetadataDebug((
+                                                ctx.attr().endpoint_id,
+                                                self,
+                                                MetadataDebug((AttributeId::OffWaitTime, false))
+                                            )),
+                                            attr_read_result
+                                        );
+                                        rs_matter_crate::dm::Reply::set(writer, attr_read_result?)
                                     }
                                     AttributeId::StartUpOnOff => {
                                         let attr_read_result = self.0.start_up_on_off(&ctx);
-                                        rs_matter_crate::dm::log_result(
-                                            &MetadataDebug((
+                                        #[cfg(feature = "defmt")]
+                                        rs_matter_crate::reexport::defmt::debug!(
+                                            "{:?} -> {:?}",
+                                            MetadataDebug((
                                                 ctx.attr().endpoint_id,
                                                 self,
-                                                MetadataDebug((AttributeId::StartUpOnOff, false)),
+                                                MetadataDebug((AttributeId::StartUpOnOff, false))
                                             )),
-                                            &attr_read_result,
+                                            attr_read_result
                                         );
-                                        Ok(rs_matter_crate::dm::Reply::set(
-                                            writer,
-                                            attr_read_result?,
-                                        )?)
+                                        #[cfg(feature = "log")]
+                                        rs_matter_crate::reexport::log::debug!(
+                                            "{:?} -> {:?}",
+                                            MetadataDebug((
+                                                ctx.attr().endpoint_id,
+                                                self,
+                                                MetadataDebug((AttributeId::StartUpOnOff, false))
+                                            )),
+                                            attr_read_result
+                                        );
+                                        rs_matter_crate::dm::Reply::set(writer, attr_read_result?)
                                     }
                                     #[allow(unreachable_code)]
-                                    _ => {
-                                        rs_matter_crate::dm::log_attr_not_supported(ctx.attr());
-                                        Err(rs_matter_crate::dm::DmErrorCode::Status(
-                                            rs_matter_crate::im::ImStatusErrorCode::UnsupportedAttribute,
-                                        )
-                                        .into())
+                                    other => {
+                                        #[cfg(feature = "defmt")]
+                                        rs_matter_crate::reexport::defmt::error!(
+                                            "Attribute {:?} not supported",
+                                            other
+                                        );
+                                        #[cfg(feature = "log")]
+                                        rs_matter_crate::reexport::log::error!(
+                                            "Attribute {:?} not supported",
+                                            other
+                                        );
+                                        Err(rs_matter_crate::error::ErrorCode::AttributeNotFound
+                                            .into())
                                     }
                                 }
                             }
@@ -1641,27 +1720,37 @@ mod tests {
                     fn write(
                         &self,
                         ctx: impl rs_matter_crate::dm::WriteContext,
-                    ) -> Result<(), rs_matter_crate::dm::DmError> {
+                    ) -> Result<(), rs_matter_crate::error::Error> {
                         ctx.attr().check_dataver(self.0.dataver())?;
                         if ctx.attr().is_system() {
-                            return Err(rs_matter_crate::dm::DmErrorCode::Status(
-                                rs_matter_crate::im::ImStatusErrorCode::InvalidAction,
-                            )
-                            .into());
+                            return Err(rs_matter_crate::error::ErrorCode::InvalidAction.into());
                         }
                         match AttributeId::try_from(ctx.attr().attr_id)? {
                             AttributeId::OnTime => {
                                 let attr_data: u16 =
                                     rs_matter_crate::tlv::FromTLV::from_tlv(ctx.data())?;
                                 let attr_write_result = self.0.set_on_time(&ctx, attr_data.clone());
-                                rs_matter_crate::dm::log_data_result(
-                                    &MetadataDebug((
+                                #[cfg(feature = "defmt")]
+                                rs_matter_crate::reexport::defmt::debug!(
+                                    "{:?}({:?}) -> {:?}",
+                                    MetadataDebug((
                                         ctx.attr().endpoint_id,
                                         self,
-                                        MetadataDebug((AttributeId::OnTime, false)),
+                                        MetadataDebug((AttributeId::OnTime, false))
                                     )),
-                                    &attr_data,
-                                    &attr_write_result,
+                                    attr_data,
+                                    attr_write_result
+                                );
+                                #[cfg(feature = "log")]
+                                rs_matter_crate::reexport::log::debug!(
+                                    "{:?}({:?}) -> {:?}",
+                                    MetadataDebug((
+                                        ctx.attr().endpoint_id,
+                                        self,
+                                        MetadataDebug((AttributeId::OnTime, false))
+                                    )),
+                                    attr_data,
+                                    attr_write_result
                                 );
                                 attr_write_result?;
                             }
@@ -1670,14 +1759,27 @@ mod tests {
                                     rs_matter_crate::tlv::FromTLV::from_tlv(ctx.data())?;
                                 let attr_write_result =
                                     self.0.set_off_wait_time(&ctx, attr_data.clone());
-                                rs_matter_crate::dm::log_data_result(
-                                    &MetadataDebug((
+                                #[cfg(feature = "defmt")]
+                                rs_matter_crate::reexport::defmt::debug!(
+                                    "{:?}({:?}) -> {:?}",
+                                    MetadataDebug((
                                         ctx.attr().endpoint_id,
                                         self,
-                                        MetadataDebug((AttributeId::OffWaitTime, false)),
+                                        MetadataDebug((AttributeId::OffWaitTime, false))
                                     )),
-                                    &attr_data,
-                                    &attr_write_result,
+                                    attr_data,
+                                    attr_write_result
+                                );
+                                #[cfg(feature = "log")]
+                                rs_matter_crate::reexport::log::debug!(
+                                    "{:?}({:?}) -> {:?}",
+                                    MetadataDebug((
+                                        ctx.attr().endpoint_id,
+                                        self,
+                                        MetadataDebug((AttributeId::OffWaitTime, false))
+                                    )),
+                                    attr_data,
+                                    attr_write_result
                                 );
                                 attr_write_result?;
                             }
@@ -1686,23 +1788,44 @@ mod tests {
                                     rs_matter_crate::tlv::FromTLV::from_tlv(ctx.data())?;
                                 let attr_write_result =
                                     self.0.set_start_up_on_off(&ctx, attr_data.clone());
-                                rs_matter_crate::dm::log_data_result(
-                                    &MetadataDebug((
+                                #[cfg(feature = "defmt")]
+                                rs_matter_crate::reexport::defmt::debug!(
+                                    "{:?}({:?}) -> {:?}",
+                                    MetadataDebug((
                                         ctx.attr().endpoint_id,
                                         self,
-                                        MetadataDebug((AttributeId::StartUpOnOff, false)),
+                                        MetadataDebug((AttributeId::StartUpOnOff, false))
                                     )),
-                                    &attr_data,
-                                    &attr_write_result,
+                                    attr_data,
+                                    attr_write_result
+                                );
+                                #[cfg(feature = "log")]
+                                rs_matter_crate::reexport::log::debug!(
+                                    "{:?}({:?}) -> {:?}",
+                                    MetadataDebug((
+                                        ctx.attr().endpoint_id,
+                                        self,
+                                        MetadataDebug((AttributeId::StartUpOnOff, false))
+                                    )),
+                                    attr_data,
+                                    attr_write_result
                                 );
                                 attr_write_result?;
                             }
-                            _ => {
-                                rs_matter_crate::dm::log_attr_not_supported(ctx.attr());
-                                return Err(rs_matter_crate::dm::DmErrorCode::Status(
-                                    rs_matter_crate::im::ImStatusErrorCode::UnsupportedAttribute,
-                                )
-                                .into());
+                            other => {
+                                #[cfg(feature = "defmt")]
+                                rs_matter_crate::reexport::defmt::error!(
+                                    "Attribute {:?} not supported",
+                                    other
+                                );
+                                #[cfg(feature = "log")]
+                                rs_matter_crate::reexport::log::error!(
+                                    "Attribute {:?} not supported",
+                                    other
+                                );
+                                return Err(
+                                    rs_matter_crate::error::ErrorCode::AttributeNotFound.into()
+                                );
                             }
                         }
                         Ok(())
@@ -1712,41 +1835,77 @@ mod tests {
                         &self,
                         ctx: impl rs_matter_crate::dm::InvokeContext,
                         reply: impl rs_matter_crate::dm::InvokeReply,
-                    ) -> Result<(), rs_matter_crate::dm::DmError> {
+                    ) -> Result<(), rs_matter_crate::error::Error> {
                         match CommandId::try_from(ctx.cmd().cmd_id)? {
                             CommandId::Off => {
                                 let cmd_invoke_result = self.0.handle_off(&ctx);
-                                rs_matter_crate::dm::log_result(
-                                    &MetadataDebug((
+                                #[cfg(feature = "defmt")]
+                                rs_matter_crate::reexport::defmt::debug!(
+                                    "{:?} -> {:?}",
+                                    MetadataDebug((
                                         ctx.cmd().endpoint_id,
                                         self,
-                                        MetadataDebug(CommandId::Off),
+                                        MetadataDebug(CommandId::Off)
                                     )),
-                                    &cmd_invoke_result,
+                                    cmd_invoke_result
+                                );
+                                #[cfg(feature = "log")]
+                                rs_matter_crate::reexport::log::debug!(
+                                    "{:?} -> {:?}",
+                                    MetadataDebug((
+                                        ctx.cmd().endpoint_id,
+                                        self,
+                                        MetadataDebug(CommandId::Off)
+                                    )),
+                                    cmd_invoke_result
                                 );
                                 cmd_invoke_result?;
                             }
                             CommandId::On => {
                                 let cmd_invoke_result = self.0.handle_on(&ctx);
-                                rs_matter_crate::dm::log_result(
-                                    &MetadataDebug((
+                                #[cfg(feature = "defmt")]
+                                rs_matter_crate::reexport::defmt::debug!(
+                                    "{:?} -> {:?}",
+                                    MetadataDebug((
                                         ctx.cmd().endpoint_id,
                                         self,
-                                        MetadataDebug(CommandId::On),
+                                        MetadataDebug(CommandId::On)
                                     )),
-                                    &cmd_invoke_result,
+                                    cmd_invoke_result
+                                );
+                                #[cfg(feature = "log")]
+                                rs_matter_crate::reexport::log::debug!(
+                                    "{:?} -> {:?}",
+                                    MetadataDebug((
+                                        ctx.cmd().endpoint_id,
+                                        self,
+                                        MetadataDebug(CommandId::On)
+                                    )),
+                                    cmd_invoke_result
                                 );
                                 cmd_invoke_result?;
                             }
                             CommandId::Toggle => {
                                 let cmd_invoke_result = self.0.handle_toggle(&ctx);
-                                rs_matter_crate::dm::log_result(
-                                    &MetadataDebug((
+                                #[cfg(feature = "defmt")]
+                                rs_matter_crate::reexport::defmt::debug!(
+                                    "{:?} -> {:?}",
+                                    MetadataDebug((
                                         ctx.cmd().endpoint_id,
                                         self,
-                                        MetadataDebug(CommandId::Toggle),
+                                        MetadataDebug(CommandId::Toggle)
                                     )),
-                                    &cmd_invoke_result,
+                                    cmd_invoke_result
+                                );
+                                #[cfg(feature = "log")]
+                                rs_matter_crate::reexport::log::debug!(
+                                    "{:?} -> {:?}",
+                                    MetadataDebug((
+                                        ctx.cmd().endpoint_id,
+                                        self,
+                                        MetadataDebug(CommandId::Toggle)
+                                    )),
+                                    cmd_invoke_result
                                 );
                                 cmd_invoke_result?;
                             }
@@ -1755,27 +1914,52 @@ mod tests {
                                     rs_matter_crate::tlv::FromTLV::from_tlv(ctx.data())?;
                                 let cmd_invoke_result =
                                     self.0.handle_off_with_effect(&ctx, cmd_data.clone());
-                                rs_matter_crate::dm::log_data_result(
-                                    &MetadataDebug((
+                                #[cfg(feature = "defmt")]
+                                rs_matter_crate::reexport::defmt::debug!(
+                                    "{:?}({:?}) -> {:?}",
+                                    MetadataDebug((
                                         ctx.cmd().endpoint_id,
                                         self,
-                                        MetadataDebug(CommandId::OffWithEffect),
+                                        MetadataDebug(CommandId::OffWithEffect)
                                     )),
-                                    &cmd_data,
-                                    &cmd_invoke_result,
+                                    cmd_data,
+                                    cmd_invoke_result
+                                );
+                                #[cfg(feature = "log")]
+                                rs_matter_crate::reexport::log::debug!(
+                                    "{:?}({:?}) -> {:?}",
+                                    MetadataDebug((
+                                        ctx.cmd().endpoint_id,
+                                        self,
+                                        MetadataDebug(CommandId::OffWithEffect)
+                                    )),
+                                    cmd_data,
+                                    cmd_invoke_result
                                 );
                                 cmd_invoke_result?;
                             }
                             CommandId::OnWithRecallGlobalScene => {
                                 let cmd_invoke_result =
                                     self.0.handle_on_with_recall_global_scene(&ctx);
-                                rs_matter_crate::dm::log_result(
-                                    &MetadataDebug((
+                                #[cfg(feature = "defmt")]
+                                rs_matter_crate::reexport::defmt::debug!(
+                                    "{:?} -> {:?}",
+                                    MetadataDebug((
                                         ctx.cmd().endpoint_id,
                                         self,
-                                        MetadataDebug(CommandId::OnWithRecallGlobalScene),
+                                        MetadataDebug(CommandId::OnWithRecallGlobalScene)
                                     )),
-                                    &cmd_invoke_result,
+                                    cmd_invoke_result
+                                );
+                                #[cfg(feature = "log")]
+                                rs_matter_crate::reexport::log::debug!(
+                                    "{:?} -> {:?}",
+                                    MetadataDebug((
+                                        ctx.cmd().endpoint_id,
+                                        self,
+                                        MetadataDebug(CommandId::OnWithRecallGlobalScene)
+                                    )),
+                                    cmd_invoke_result
                                 );
                                 cmd_invoke_result?;
                             }
@@ -1784,23 +1968,44 @@ mod tests {
                                     rs_matter_crate::tlv::FromTLV::from_tlv(ctx.data())?;
                                 let cmd_invoke_result =
                                     self.0.handle_on_with_timed_off(&ctx, cmd_data.clone());
-                                rs_matter_crate::dm::log_data_result(
-                                    &MetadataDebug((
+                                #[cfg(feature = "defmt")]
+                                rs_matter_crate::reexport::defmt::debug!(
+                                    "{:?}({:?}) -> {:?}",
+                                    MetadataDebug((
                                         ctx.cmd().endpoint_id,
                                         self,
-                                        MetadataDebug(CommandId::OnWithTimedOff),
+                                        MetadataDebug(CommandId::OnWithTimedOff)
                                     )),
-                                    &cmd_data,
-                                    &cmd_invoke_result,
+                                    cmd_data,
+                                    cmd_invoke_result
+                                );
+                                #[cfg(feature = "log")]
+                                rs_matter_crate::reexport::log::debug!(
+                                    "{:?}({:?}) -> {:?}",
+                                    MetadataDebug((
+                                        ctx.cmd().endpoint_id,
+                                        self,
+                                        MetadataDebug(CommandId::OnWithTimedOff)
+                                    )),
+                                    cmd_data,
+                                    cmd_invoke_result
                                 );
                                 cmd_invoke_result?;
                             }
-                            _ => {
-                                rs_matter_crate::dm::log_cmd_not_supported(ctx.cmd());
-                                return Err(rs_matter_crate::dm::DmErrorCode::Status(
-                                    rs_matter_crate::im::ImStatusErrorCode::UnsupportedCommand,
-                                )
-                                .into());
+                            other => {
+                                #[cfg(feature = "defmt")]
+                                rs_matter_crate::reexport::defmt::error!(
+                                    "Command {:?} not supported",
+                                    other
+                                );
+                                #[cfg(feature = "log")]
+                                rs_matter_crate::reexport::log::error!(
+                                    "Command {:?} not supported",
+                                    other
+                                );
+                                return Err(
+                                    rs_matter_crate::error::ErrorCode::CommandNotFound.into()
+                                );
                             }
                         }
                         Ok(())

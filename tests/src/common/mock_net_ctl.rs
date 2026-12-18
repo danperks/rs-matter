@@ -42,7 +42,7 @@ use rs_matter::dm::clusters::wifi_diag::{
 use rs_matter::dm::networks::NetChangeNotif;
 use rs_matter::error::Error;
 use rs_matter::tlv::Nullable;
-use rs_matter::utils::sync::MaybeSend;
+use rs_matter::utils::sync::DynBase;
 
 /// A canned Wi-Fi network, as reported by `ScanNetworks`.
 pub struct MockWifiNetwork {
@@ -160,7 +160,7 @@ impl NetCtl for MockNetCtl {
 
     async fn scan<F>(&self, network: Option<&[u8]>, mut f: F) -> Result<(), NetCtlError>
     where
-        F: FnMut(&NetworkScanInfo) -> Result<(), Error> + MaybeSend,
+        F: FnMut(&NetworkScanInfo) -> Result<(), Error>,
     {
         let mut found = false;
 
@@ -216,7 +216,7 @@ impl NetCtl for MockNetCtl {
     async fn connect(&self, creds: &WirelessCreds<'_>) -> Result<(), NetCtlError> {
         // Only the credential type is checked; the node stays reachable on the
         // interface it was already reachable on.
-        Ok(self.net_type.check_creds(creds)?)
+        Ok(creds.check_match(self.net_type)?)
     }
 }
 
@@ -247,6 +247,8 @@ impl NetChangeNotif for MockNetCtl {
         core::future::pending().await
     }
 }
+
+impl DynBase for MockNetCtl {}
 
 impl WirelessDiag for MockNetCtl {
     fn connected(&self) -> Result<bool, Error> {

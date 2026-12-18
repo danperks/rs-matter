@@ -37,6 +37,9 @@
 use core::num::NonZeroU8;
 use core::pin::pin;
 
+use embassy_futures::select::{select, Either};
+use embassy_time::{Duration, Timer};
+
 use log::info;
 
 use rs_matter::cert::gen::VALID_FOREVER;
@@ -45,7 +48,7 @@ use rs_matter::crypto::{
     test_only_crypto, CanonAeadKey, CanonAeadKeyRef, CanonPkcSecretKey, Crypto, Rng, SecretKey,
     SigningSecretKey, AEAD_CANON_KEY_LEN,
 };
-use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM};
+use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::error::Error;
 use rs_matter::onboard::cac::RcacGenerator;
 use rs_matter::onboard::noc::NocGenerator;
@@ -55,14 +58,10 @@ use rs_matter::sc::SecureChannel;
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::{Address, NoNetwork};
 
-use rs_matter::utils::futures::{select, Coalesce, Either};
-use rs_matter::utils::timers::{Duration, Timer};
+use rs_matter::utils::select::Coalesce;
 use rs_matter::Matter;
 
-use crate::common::{
-    create_localhost_socket_pair, init_env_logger, run_device_controller,
-    secure_sessions_peer_mrp_params, TEST_CTL_DET_MRP, TEST_DEV_DET_MRP,
-};
+use crate::common::{create_localhost_socket_pair, init_env_logger, run_device_controller};
 
 #[allow(dead_code)]
 mod common;
@@ -151,8 +150,8 @@ fn test_case_resumption_round_trip() {
 
         // ---- 2. Set up two Matter instances ----
 
-        let device_matter = Matter::new(&TEST_DEV_DET_MRP, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
-        let controller_matter = Matter::new(&TEST_CTL_DET_MRP, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
+        let device_matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
+        let controller_matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
 
         // ---- 3. Install the same fabric in both fabric tables ----
         //
@@ -215,7 +214,7 @@ fn test_case_resumption_round_trip() {
 
         // ---- 5. Device side: transport + SecureChannel responder ----
 
-        let sc = SecureChannel::new(&device_matter, &crypto, &());
+        let sc = SecureChannel::new(&crypto, &());
         let responder = Responder::new("device", sc, &device_matter, 0);
 
         let device_fut = async {
@@ -307,23 +306,6 @@ fn test_case_resumption_round_trip() {
                     "controller and device disagree on cache contents after handshake #2"
                 );
 
-                // Both the full and the resumed session pace the device by
-                // what it advertised (Sigma2 / Sigma2_Resume), not by our own
-                // defaults.
-                let params = secure_sessions_peer_mrp_params(&controller_matter);
-                assert_eq!(params.len(), 2);
-                for (sai, sii, _) in params {
-                    assert_eq!((sai, sii), (700, 9000));
-                }
-
-                // And the device paces the controller by what it advertised
-                // in Sigma1, with and without resumption.
-                let params = secure_sessions_peer_mrp_params(&device_matter);
-                assert_eq!(params.len(), 2);
-                for (sai, sii, _) in params {
-                    assert_eq!((sai, sii), (650, 8000));
-                }
-
                 info!("CASE resumption verified end-to-end");
                 Ok::<_, Error>(())
             });
@@ -360,15 +342,13 @@ async fn run_case_handshake<C: Crypto>(
     fab_idx: NonZeroU8,
     peer_node_id: u64,
 ) -> Result<(), Error> {
-    let exchange = Exchange::initiate_plaintext(matter.transport(), crypto, peer_addr).await?;
+    let exchange = Exchange::initiate_plaintext(matter, crypto, peer_addr).await?;
 
     let mut case_fut = pin!(CaseInitiator::perform(
-        matter,
         exchange,
         crypto,
         fab_idx,
         peer_node_id,
-        None,
     ));
     let mut timeout = pin!(Timer::after(Duration::from_secs(30)));
 

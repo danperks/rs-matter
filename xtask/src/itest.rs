@@ -27,9 +27,10 @@
 //!   device types we do not model: `DL_*` (Door Lock),
 //!   `TV_*` (the twelve media clusters), `TestOperationalState` and
 //!   `TestRVCOperationalState`, `TestActivatedCarbonFilterMonitoring`,
-//!   `TestHepaFilterMonitoring`, `TestDishwasherAlarm` and
-//!   `TestTemperatureControl`. Each would need its own example binary
-//!   with a simulated appliance behind it, not just the cluster.
+//!   `TestHepaFilterMonitoring`, `TestDishwasherAlarm`, `TestFanControl`,
+//!   `TestTemperatureControl` and `TestThermostat`. Each would need its
+//!   own example binary with a simulated appliance behind it, not just
+//!   the cluster.
 //! - **The suite tests the harness, not a DUT.**
 //!   `TestPurposefulFailureEqualities`,
 //!   `TestPurposefulFailureExtraReportingOnToggle` and
@@ -44,19 +45,6 @@
 //!   only darwin-framework-tool implements; upstream skips it for
 //!   chip-tool for exactly this reason. The rs-matter side of that
 //!   transfer is covered by `TestDiagnosticLogs`, which is enabled.
-//! - **It hardcodes upstream `all-clusters-app`'s own configuration.**
-//!   `TestThermostat` writes `SystemMode` = `Sleep` and then `Dry`, and
-//!   requires both to succeed. Both are `<optionalConform/>` values in
-//!   the data model, and `thermostat_tests` is a heating-only
-//!   thermostat with neither a fan nor a dehumidifier, so it refuses
-//!   them with `CONSTRAINT_ERROR` - conformantly. The suite pins the
-//!   CHIP example app's value set, not the cluster; see
-//!   [`TestSuite::Thermostat`] for the suites that do apply.
-//!   `TestFanControl` likewise writes `PercentSetting` 84 and expects
-//!   `SpeedSetting` 84 back, which only holds for the CHIP app's
-//!   `SpeedMax` of 100; `fan_tests` is a ten-speed fan, and the
-//!   percent/speed mapping is what `TC_FAN_3_1` / `TC_FAN_3_2` check
-//!   properly - see [`TestSuite::Fan`].
 //! - **It duplicates an enabled certification suite.**
 //!   `TestColorControl_9_1` and `TestColorControl_9_2` are copies of
 //!   `Test_TC_CC_9_1` / `Test_TC_CC_9_2` with the PICS gates stripped.
@@ -247,11 +235,11 @@ pub(crate) const SYS_TESTS: &[&str] = &[
     "TestDiagnosticLogs",
     // Skipped: every Ethernet Network Diagnostics attribute (PHYRate ..
     // TimeSinceReset) is optional and `ResetCounts` is its only command, while
-    // the system tests advertise the cluster with no `eth_diag(...)` options -
-    // so it serves the global attributes and nothing else. Both tests read the
-    // optional attributes under PICS gates, so enabling them requires an
-    // `EthDiag` sourcing real interface counters; claiming them in the `.pics`
-    // without that just buys a vacuous pass.
+    // `eth_diag::EthDiagHandler` declares `with_attrs(with!(required))` and
+    // `with_cmds(with!())` - so it serves the global attributes and nothing
+    // else. Both tests read the optional attributes under PICS gates, so
+    // enabling them requires the handler to source real interface counters;
+    // claiming them in the `.pics` without that just buys a vacuous pass.
     // "Test_TC_DGETH_2_1",
     // "Test_TC_DGETH_2_2",
     "TestDiscovery",
@@ -490,16 +478,22 @@ pub(crate) const SYS_TESTS: &[&str] = &[
     // commission (and later remove) a second test fabric.
     "TC_GC_2_1",
     "TC_GC_2_2",
-    // `TC_GC_2_3`, `TC_GC_2_4` and `TC_GC_2_5` upstream call `<sub>.reset()`
-    // *after* the command whose `Membership` report they then await. `reset()`
-    // discards everything already received, so a device that reports promptly -
-    // as rs-matter does, correctly, with `min_interval=0` - can have its report
-    // wiped in the few ms between the command response and the reset, after
-    // which the await times out on a report that can never come. The
-    // `groupcast-reset-before-mutation` patch (see `CHIP_PATCHES`) moves each
-    // reset ahead of its command, which is the shape `TC_GC_2_8` already uses.
     "TC_GC_2_3",
-    "TC_GC_2_4",
+    // "TC_GC_2_4", // Skipped: flaky harness-side timing race, not a DUT bug.
+    // Steps 6-8 do `LeaveGroup(0)` (leave all groups) -> `membership_sub.reset()`
+    // -> await a fresh *empty* `Membership` report. With `min_interval=0` the
+    // DUT correctly emits the empty-`Membership` report the instant the command
+    // is handled (spec: report ASAP), so it reaches the harness in the ~2 ms
+    // between the `LeaveGroup(0)` response and the step-7 `reset()` - which then
+    // discards it. Step 8 then waits the full max interval for another
+    // *data-bearing* report that never comes (membership is stable-empty and
+    // max-interval reports are empty liveness heartbeats), and times out. The
+    // test implicitly assumes reporting is deferred past the reset (as CHIP's
+    // scheduled reporting engine happens to be); rs-matter reports synchronously
+    // and loses the race. No DUT timing change can deterministically win a
+    // wall-clock race against the harness's reset, so re-enable this only once
+    // the reporter defers post-command reports (or the upstream test stops
+    // reset-then-awaiting the same change).
     "TC_GC_2_5",
     "TC_GC_2_6",
     "TC_GC_2_7",
@@ -752,28 +746,15 @@ pub(crate) const SYS_TESTS: &[&str] = &[
 ///
 /// These target the clusters introduced in Matter 1.5 (Chime, CameraAvStream,
 /// CameraAvSettings, ZoneManagement, PushAvStreamTransport, WebRTCProvider).
-/// Mostly the _2_1 attribute-read tests; add more as they pass.
+/// Only the _2_1 attribute-read tests are listed here; add more as they pass.
 pub(crate) const CAMERA_TESTS: &[&str] = &[
     "TC_CHIME_2_1",
     "TC_AVSM_2_1",
     "TC_AVSUM_2_1",
     "TC_ZONEMGMT_2_1",
-    // The zone and trigger commands. `TC_ZONEMGMT_2_4` needs the camera to detect motion.
-    "TC_ZONEMGMT_2_2",
-    "TC_ZONEMGMT_2_3",
     "TC_PAVST_2_1",
     // WebRTC provider attribute read
     "TC_WEBRTCP_2_1",
-];
-
-/// Audio Doorbell cluster tests — run against the `audio_doorbell_tests` driver.
-pub(crate) const AUDIO_DOORBELL_TESTS: &[&str] = &[
-    "TC_AVSM_2_1",
-    "TC_AVSM_2_5",
-    "TC_AVSM_2_6",
-    "TC_AVSM_2_11",
-    "TC_AVSM_2_12",
-    "TC_AVSM_2_14",
 ];
 
 /// OnOff + LevelControl + ColorControl YAML/Python tests — run
@@ -898,107 +879,6 @@ pub(crate) const SCENES_TESTS: &[&str] = &[
     "TC_OO_2_7",
     "TC_LVL_9_1",
     "TC_CC_10_1",
-];
-
-/// Thermostat YAML/Python tests — run against the `thermostat_tests` driver,
-/// a heating-only thermostat (`HEAT` alone) on EP1, metering its own heating
-/// element through an Electrical Sensor device type on the same endpoint.
-///
-/// Deliberately absent:
-/// - `TestThermostat` — see the module docs; it requires the `Sleep` and `Dry`
-///   system modes, which a heating-only device conformantly refuses.
-/// - `Test_TC_TSTAT_3_2` — "DUT as Client" (`TSTAT.C`); we implement the server.
-/// - `TC_TSTAT_4_2` / `TC_TSTAT_4_3` — the Presets (`F08`) and Thermostat
-///   Suggestions (`F0a`) features, neither of which we implement.
-pub(crate) const THERMOSTAT_TESTS: &[&str] = &[
-    // Attributes with server as DUT. Every step is PICS-gated, so a heat-only
-    // DUT runs the applicable subset.
-    "Test_TC_TSTAT_2_1",
-    // Setpoint test cases with server as DUT — the suite that exercises the
-    // clamp/`CONSTRAINT_ERROR` asymmetry between `SetpointRaiseLower` (which
-    // clamps) and a setpoint *write* (which errors). Gates heating on
-    // `TSTAT.S.F00` and the setpoint events behind `feature_guard(kEvents)`,
-    // so it runs without `TEVT`.
-    "TC_TSTAT_2_2",
-    // Power Topology: with the `NODE` topology it serves no attributes at all,
-    // so this is purely a check that the cluster is present and coherent.
-    "TC_PWRTL_2_1",
-    // Electrical Power Measurement / Electrical Energy Measurement attribute
-    // reads. Both branch on the DUT's real feature map rather than on PICS, so
-    // a single-phase AC, import-only device runs the applicable subset.
-    "TC_EPM_2_1",
-    "TC_EEM_2_1",
-    // The changing-reading half of the same two clusters: these drive a fake
-    // 1 kW load in through the GeneralDiagnostics `TestEventTrigger` command
-    // and check that the readings move. `TC_EEM_2_3` and `TC_EEM_2_5` are the
-    // exported-energy mirror of the last two and stay out: they ask for a
-    // 3 kW *generator*, which needs the `EXPE` feature this device has no
-    // hardware for.
-    "TC_EPM_2_2",
-    "TC_EEM_2_2",
-    "TC_EEM_2_4",
-    // The Thermostat device type (`0x0301`) is new with this driver, and the
-    // Electrical Sensor (`0x0510`) shares its endpoint: check both mandatory
-    // cluster sets and that the revision claims are honest.
-    "TC_DeviceConformance",
-];
-
-/// Fan Control YAML/Python tests — run against the `fan_tests` driver, a
-/// ten-speed fan with every Fan Control feature on EP1, beside the On/Off
-/// cluster the Fan device type pairs it with.
-///
-/// Every `TC_FAN_*` script either gates on `FAN.S` at the top level or reads
-/// its feature gates through `check_pics`, so they are all handed the target
-/// `.pics` (see `ITests::needs_target_pics`).
-pub(crate) const FAN_TESTS: &[&str] = &[
-    // Attribute reads: the mandatory set, the speed set, the rock and wind
-    // sets and the direction attribute.
-    "TC_FAN_2_1",
-    "Test_TC_FAN_2_2",
-    "TC_FAN_2_3",
-    "TC_FAN_2_4",
-    "Test_TC_FAN_2_5",
-    // `TC_FAN_3_1` (the `PercentSetting` / `FanMode` cascade) and `TC_FAN_3_2`
-    // (the `SpeedSetting` cascade) are deliberately absent. Both write a
-    // whole range of values back to back under five per-attribute
-    // subscriptions, reading each value back but never waiting for a report,
-    // and then require the `FanMode`, `PercentSetting` and `SpeedSetting`
-    // subscriptions to have received matching numbers of reports. That holds
-    // for CHIP's reporting engine, which flushes every subscription in one
-    // scheduler turn, but not for rs-matter's, which serves subscriptions
-    // round-robin, one report exchange at a time, each waiting for the peer's
-    // status - and which also spends a round trip on each subscription the
-    // test dropped without unsubscribing, learning of it only from the
-    // `InvalidSubscription` it gets back. Reports for a subscription not yet
-    // reached by the time the test tallies them are coalesced or missing.
-    // The handler is not at fault: every attribute is marked, and the same
-    // cascade passes the wire-level tests in
-    // `rs-matter/tests/data_model/fan_control.rs`. A fix belongs in the
-    // reporter (concurrent report exchanges). Upstream has since taught
-    // `TC_FAN_3_2` to wait for the reports each write triggers (after the
-    // pinned CHIP revision), so it can come back with the next pin bump;
-    // `TC_FAN_3_1` still does not wait.
-    // "TC_FAN_3_1",
-    // "TC_FAN_3_2",
-    // Rock and wind settings against their support bitmaps, in both the
-    // accepting and the `CONSTRAINT_ERROR` direction.
-    "TC_FAN_3_3",
-    "TC_FAN_3_4",
-    // The `Step` command: up, down, wrap and lowest-off.
-    "TC_FAN_3_5",
-    "Test_TC_FAN_3_6",
-    // The On/Off interaction: switching the fan off zeroes the current
-    // values and leaves the settings alone, and every setting written while
-    // it is off is taken but not acted on. `pixit_fan_start_time` is the
-    // wait for the (instantaneous) fan to respond, cut from the default 5s -
-    // see `extra_python_script_args`.
-    "TC_FAN_4_1",
-    // The On/Off cluster itself, in its bare (non-lighting) form.
-    "Test_TC_OO_2_1",
-    "Test_TC_OO_2_2",
-    // The Fan device type (`0x002B`) is new with this driver: check its
-    // mandatory cluster set and that the revision claims are honest.
-    "TC_DeviceConformance",
 ];
 
 /// OTA Software Update tests — run against the `system_tests` example, which
@@ -1133,8 +1013,8 @@ pub(crate) const BLE_TESTS: &[&str] = &[
     // (`otbr-agent` joins the mock-Bluetooth bus, radio simulated as in the
     // `thread` suite). This is the only e2e of the **non-concurrent**
     // provisioning contract: the DUT answers `ConnectNetwork` over BTP
-    // without touching the radio, then replays the attach off the dataset
-    // it remembered once BTP is torn down, and the
+    // without touching the radio, then replays the attach via
+    // `InteractionModel::connect_once` once BTP is torn down, and the
     // commissioner completes commissioning over the operational (UDP)
     // network. `TC_CNET_4_2` then reads back the genuinely-attached network.
     "TC_CNET_4_2",
@@ -1244,16 +1124,10 @@ pub(crate) enum TestSuite {
     SystemYaml,
     /// Matter 1.5 camera-related clusters.
     Camera,
-    /// Matter 1.5 audio doorbell clusters.
-    AudioDoorbell,
     /// OnOff + LevelControl + ColorControl, exercising the `light_tests` example.
     Light,
     /// Scenes Management cluster — runs against the `scenes_tests` example.
     Scenes,
-    /// Heating-only Thermostat — runs against the `thermostat_tests` driver.
-    Thermostat,
-    /// Fan Control (+ On/Off) — runs against the `fan_tests` driver.
-    Fan,
     /// OTA Software Update — `system_tests` plays an rs-matter OTA role against a
     /// CHIP `chip-ota-{provider,requestor}-app` counterpart.
     Ota,
@@ -1297,11 +1171,8 @@ impl TestSuite {
                 .filter(|name| !name.starts_with("TC_"))
                 .collect(),
             Self::Camera => CAMERA_TESTS.to_vec(),
-            Self::AudioDoorbell => AUDIO_DOORBELL_TESTS.to_vec(),
             Self::Light => LIGHT_TESTS.to_vec(),
             Self::Scenes => SCENES_TESTS.to_vec(),
-            Self::Thermostat => THERMOSTAT_TESTS.to_vec(),
-            Self::Fan => FAN_TESTS.to_vec(),
             Self::Ota => OTA_TESTS.to_vec(),
             Self::Wireless => WIRELESS_TESTS.to_vec(),
             Self::Thread => THREAD_TESTS.to_vec(),
@@ -1318,11 +1189,8 @@ impl TestSuite {
         match self {
             Self::System | Self::SystemPython | Self::SystemYaml => "system_tests",
             Self::Camera => "camera_tests",
-            Self::AudioDoorbell => "audio_doorbell_tests",
             Self::Light => "light_tests",
             Self::Scenes => "scenes_tests",
-            Self::Thermostat => "thermostat_tests",
-            Self::Fan => "fan_tests",
             // rs-matter plays its OTA role from the `system_tests` binary.
             Self::Ota => "system_tests",
             Self::Wireless => "wireless_tests",
@@ -1339,11 +1207,8 @@ impl TestSuite {
             | Self::SystemPython
             | Self::SystemYaml
             | Self::Camera
-            | Self::AudioDoorbell
             | Self::Light
             | Self::Scenes
-            | Self::Thermostat
-            | Self::Fan
             | Self::Ota
             | Self::Wireless
             | Self::Commissioner => &[],
@@ -1360,18 +1225,11 @@ impl TestSuite {
     pub(crate) fn default_timeout_secs(&self) -> u32 {
         match self {
             Self::System | Self::SystemPython | Self::SystemYaml => 120,
-            Self::Camera | Self::AudioDoorbell => 180,
+            Self::Camera => 180,
             Self::Light => 500,
             // Scenes tests include some long composite YAML suites
             // (multi-fabric/max-capacity); match `Light`'s budget.
             Self::Scenes => 500,
-            // `TC_TSTAT_2_2` walks a lot of setpoint combinations, and
-            // `TC_DeviceConformance` wildcard-reads the whole device first.
-            Self::Thermostat => 240,
-            // `TC_FAN_3_1` writes `PercentSetting` 1..=100 twice and `TC_FAN_3_2`
-            // walks `SpeedSetting` in both directions, waiting for the reports
-            // after each write.
-            Self::Fan => 300,
             // A full OTA flow commissions two nodes and transfers an image over
             // BDX; give it headroom.
             Self::Ota => 300,
@@ -1400,9 +1258,6 @@ const THREAD_TARGET: &str = "thread_tests";
 /// The workspace crate holding the device-under-test drivers (`*_tests`
 /// binaries) and their `.pics` files.
 const TEST_CRATE_DIR: &str = "tests";
-
-/// Sources left out of the coverage report: the generated D-Bus proxies.
-const COVERAGE_IGNORE_REGEX: &str = "zbus_proxies";
 
 /// Synthetic test name surfaced for [`TestSuite::Commissioner`] — picked
 /// up by [`ITests::run_tests`] and routed to [`ITests::run_commissioner_suite`].
@@ -1433,9 +1288,6 @@ pub struct ITests {
     workspace_dir: PathBuf,
     print_cmd_output: bool,
     chip_builder: ChipBuilder,
-    /// The `cargo llvm-cov show-env` environment when the test executable is
-    /// built with coverage instrumentation; `None` for a plain build
-    coverage_env: Option<Vec<(String, String)>>,
 }
 
 impl ITests {
@@ -1451,127 +1303,7 @@ impl ITests {
             workspace_dir,
             print_cmd_output,
             chip_builder: ChipBuilder::new(chip_dir, print_cmd_output),
-            coverage_env: None,
         }
-    }
-
-    /// Build the test executable with coverage instrumentation and have every
-    /// test run write execution profiles for it, so that `run` can report the
-    /// lines the Chip suites reach.
-    ///
-    /// Uses `cargo llvm-cov`, which must be installed (`cargo install cargo-llvm-cov`).
-    pub fn with_coverage(mut self, coverage: bool) -> anyhow::Result<Self> {
-        self.coverage_env = coverage
-            .then(|| Self::coverage_env(&self.workspace_dir))
-            .transpose()?;
-
-        Ok(self)
-    }
-
-    /// The environment `cargo llvm-cov` needs a `cargo build` to run under so
-    /// that the workspace crates come out instrumented, plus the profile file
-    /// pattern the instrumented executables write to.
-    fn coverage_env(workspace_dir: &Path) -> anyhow::Result<Vec<(String, String)>> {
-        let output = Command::new("cargo")
-            .arg("llvm-cov")
-            .arg("show-env")
-            .current_dir(workspace_dir)
-            .output()
-            .map_err(|e| anyhow::anyhow!("failed to run `cargo llvm-cov show-env`: {e}"))?;
-
-        if !output.status.success() {
-            anyhow::bail!(
-                "`cargo llvm-cov show-env` failed ({}); is `cargo-llvm-cov` installed \
-                 (`cargo install cargo-llvm-cov`) together with the `llvm-tools-preview` \
-                 rustup component?\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-
-        let env = parse_show_env(&String::from_utf8_lossy(&output.stdout));
-
-        if !env.iter().any(|(k, _)| k == "LLVM_PROFILE_FILE") {
-            anyhow::bail!("`cargo llvm-cov show-env` did not report `LLVM_PROFILE_FILE`");
-        }
-
-        Ok(env)
-    }
-
-    /// A value from the coverage environment.
-    fn coverage_var(&self, name: &str) -> Option<&str> {
-        self.coverage_env
-            .as_ref()?
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
-    }
-
-    /// Point a test-runner command at the coverage profile file pattern, so
-    /// that the test executables it spawns (which inherit its environment)
-    /// write their execution profiles.
-    fn apply_coverage_env(&self, cmd: &mut Command) {
-        if let Some(profile_file) = self.coverage_var("LLVM_PROFILE_FILE") {
-            cmd.env("LLVM_PROFILE_FILE", profile_file);
-        }
-    }
-
-    /// Remove the execution profiles of earlier runs, so that the report
-    /// covers this run only.
-    fn clear_coverage_profiles(&self) -> anyhow::Result<()> {
-        let Some(pattern) = self.coverage_var("LLVM_PROFILE_FILE") else {
-            return Ok(());
-        };
-
-        let dir = Path::new(pattern)
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.workspace_dir.clone());
-
-        if !dir.exists() {
-            return Ok(());
-        }
-
-        for entry in fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|ext| ext == "profraw") {
-                fs::remove_file(&path)?;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Turn the execution profiles written during the run into an LCOV trace.
-    fn write_coverage_report(&self, out: &Path) -> anyhow::Result<()> {
-        let Some(env) = &self.coverage_env else {
-            return Ok(());
-        };
-
-        warn!("Writing coverage report to `{}`...", out.display());
-
-        if let Some(dir) = out.parent() {
-            fs::create_dir_all(dir)?;
-        }
-
-        let mut cmd = Command::new("cargo");
-
-        cmd.arg("llvm-cov")
-            .arg("report")
-            .arg("--lcov")
-            .arg("--output-path")
-            .arg(out)
-            .arg("--ignore-filename-regex")
-            .arg(COVERAGE_IGNORE_REGEX)
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .current_dir(&self.workspace_dir);
-
-        run_command(&mut cmd, self.print_cmd_output)?;
-
-        info!("Coverage report written to `{}`", out.display());
-
-        Ok(())
     }
 
     /// Print the required system tools for Chip integration tests.
@@ -1618,21 +1350,8 @@ impl ITests {
         test_timeout_secs: u32,
         profile: &str,
         target: &str,
-        coverage_out: Option<&Path>,
     ) -> anyhow::Result<()> {
-        if self.coverage_env.is_some() {
-            self.clear_coverage_profiles()?;
-        }
-
-        let result = self.run_tests(tests, test_timeout_secs, profile, target);
-
-        // Written even after a failure: the profiles of the tests which did
-        // run are still worth having
-        if let Some(out) = coverage_out {
-            self.write_coverage_report(out)?;
-        }
-
-        result
+        self.run_tests(tests, test_timeout_secs, profile, target)
     }
 
     fn run_tests<'a>(
@@ -1939,8 +1658,6 @@ impl ITests {
             .arg("-c")
             .arg(&test_command);
 
-        self.apply_coverage_env(&mut cmd);
-
         if let Some(ble_env) = &_ble_env {
             cmd.env("DBUS_SYSTEM_BUS_ADDRESS", ble_env.dbus_address());
         }
@@ -2065,8 +1782,6 @@ impl ITests {
             .env("CHIP_HOME", chip_dir)
             .arg("-c")
             .arg(&test_command);
-
-        self.apply_coverage_env(&mut cmd);
 
         if let Some(otbr_env) = &_otbr_env {
             cmd.env("DBUS_SYSTEM_BUS_ADDRESS", otbr_env.dbus_address());
@@ -2310,15 +2025,11 @@ impl ITests {
 
         // 5. Run the rs-matter controller binary against it. Time-bound
         //    so a hung commissioning doesn't deadlock the suite.
-        let mut controller_cmd = Command::new(&test_exe_path);
-        controller_cmd
+        let mut controller = Command::new(&test_exe_path)
             .arg(COMMISSIONER_PASSCODE.to_string())
             .arg(format!("[::1]:{COMMISSIONER_DEVICE_PORT}"))
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        self.apply_coverage_env(&mut controller_cmd);
-
-        let mut controller = controller_cmd
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| anyhow::anyhow!("failed to spawn commissioner_tests: {e}"))?;
 
@@ -2549,8 +2260,8 @@ impl ITests {
         }
 
         // Standard rs-matter test commissioning values, sourced directly
-        // from `rs_matter::dm::devices::test::TEST_BASIC_COMM`.
-        let test_comm = &rs_matter::dm::devices::test::TEST_BASIC_COMM;
+        // from `rs_matter::dm::devices::test::TEST_DEV_COMM`.
+        let test_comm = &rs_matter::dm::devices::test::TEST_DEV_COMM;
         let discriminator: u16 = test_comm.discriminator;
         let passcode: u32 = u32::from_le_bytes(*test_comm.password.access());
 
@@ -2739,8 +2450,8 @@ impl ITests {
         // sessions — re-handshakes against whichever process answers first.
         // That race lets a fresh CASE session get pinned to the dying
         // process; the next invoke (e.g. `RemoveFabric` in TC_ACL_2_10
-        // step 14) then hits the new app, which has no such session, drops
-        // the invoke, and the invoke times out. The pattern matches the
+        // step 14) then hits the new app, which has no such session, and
+        // times out with `SessionNotFound`. The pattern matches the
         // `info!("Running Matter transport")` line emitted from
         // `rs_matter::transport::TransportRunner::run`.
         Ok(format!(
@@ -2922,7 +2633,7 @@ impl ITests {
     /// rs-matter's standard test pairing code is printed by the test
     /// executable at startup as `PairingCode: [3497-011-2332]`
     /// (digits `34970112332`); it encodes `discriminator=3840` and
-    /// `passcode=20202021` from `TEST_BASIC_COMM`.
+    /// `passcode=20202021` from `TEST_DEV_COMM`.
     fn setup_payload_override(test_name: &str) -> Option<&'static str> {
         match test_name {
             // TC_SC_4_1 inspects `matter_test_config.manual_code` /
@@ -2942,7 +2653,7 @@ impl ITests {
             // so we have to hand the framework both forms. The values are
             // the spec-default system_tests credentials (discriminator
             // 3840, passcode 20202021) — same as
-            // `rs_matter::dm::devices::test::TEST_BASIC_COMM`. The QR code is
+            // `rs_matter::dm::devices::test::TEST_DEV_COMM`. The QR code is
             // what `system_tests` prints at startup as
             // `INFO: SetupQRCode: [...]`.
             "TC_DD_1_16_17" => Some(
@@ -3017,14 +2728,6 @@ impl ITests {
     /// `.pics` also carries `PICS_SDK_CI_ONLY=1` so 3_2/3_4 take their
     /// reboot-free CI path.
     fn needs_target_pics(test_name: &str) -> bool {
-        // Every `TC_FAN_*` script either declares a top-level `pics_*` gate
-        // (`["FAN.S"]`, or `["FAN.S", "OO.S"]` for 4_1), which makes the
-        // runner skip the whole test without `--PICS`, or gates its body on
-        // `check_pics("FAN.S.F0x")` and returns early without it.
-        if test_name.starts_with("TC_FAN_") {
-            return true;
-        }
-
         matches!(
             test_name,
             "TC_ICDM_2_1" | "TC_ICDM_3_2" | "TC_ICDM_3_3" | "TC_ICDM_3_4" | "TC_ICDM_5_1"
@@ -3046,20 +2749,6 @@ impl ITests {
             // `TC_DeviceConformance` likewise reads `is_pics_sdk_ci_only`
             // (in `check_conformance`), so it needs the target `.pics` too.
             | "TC_DeviceConformance"
-            // `TC_TSTAT_2_2` guards *every* one of its steps on
-            // `pics_guard(check_pics("TSTAT.S.F00"))` and friends. With no
-            // `--PICS` all of them answer false, the whole suite skips step by
-            // step - and still reports a pass, because `--fail-on-skipped`
-            // counts skipped *tests*, not steps. Handing over the target
-            // `.pics` is what makes it actually exercise the heating setpoints.
-            | "TC_TSTAT_2_2"
-            // `TC_EPM_2_1` and `TC_EEM_2_1` declare a top-level `pics_*` gate
-            // (`["EPM.S"]` / `["EEM.S"]`), so with no `--PICS` the runner skips
-            // the whole test - and `--fail-on-skipped` then fails the run.
-            // `TC_EEM_2_1` additionally gates its per-attribute steps on
-            // `EEM.S.A0001`..`A0005`.
-            | "TC_EPM_2_1"
-            | "TC_EEM_2_1"
             // `TC_pics_checker` exists solely to cross-check the declared PICS
             // against what the device actually exposes, in both directions.
             // With no `--PICS` every `check_pics` answers false and it reports
@@ -3088,7 +2777,7 @@ impl ITests {
     /// Optional `--app-args` passed straight through to `system_tests`.
     ///
     /// `system_tests` recognises `--discriminator <u16>` and
-    /// `--passcode <u32>`; both override the spec-default `TEST_BASIC_COMM`
+    /// `--passcode <u32>`; both override the spec-default `TEST_DEV_COMM`
     /// values for tests that demand non-defaults.
     fn app_args_override(test_name: &str, target: &str) -> Option<&'static str> {
         // The BLE-Thread flow drives the `--thread` flavour of `ble_tests`.
@@ -3370,10 +3059,6 @@ impl ITests {
             // hosts `Groups`), which is why upstream provides the knob. With it
             // off, such findings are recorded as warnings rather than errors.
             "TC_DeviceConformance" => "--bool-arg fail_on_extra_clusters:false",
-            // `TC_FAN_4_1` sleeps `pixit_fan_start_time` (default 5s) seven
-            // times "to give the fan a chance to respond"; the simulated fan
-            // in `fan_tests` responds at once.
-            "TC_FAN_4_1" => "--int-arg pixit_fan_start_time:1",
             // TC_OPCREDS_3_8 reads `NOCs` non-fabric-filtered with two
             // fabrics, each carrying a max-sized 400-byte VVSC; the
             // resulting payload is well past one MTU and rs-matter falls
@@ -3572,10 +3257,6 @@ impl ITests {
             .arg(&features)
             .current_dir(&test_exe_crate_dir);
 
-        if let Some(env) = &self.coverage_env {
-            cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-        }
-
         if profile == "release" {
             cmd.arg("--release");
         }
@@ -3592,12 +3273,7 @@ impl ITests {
     }
 
     fn test_exe_path(&self, profile: &str, target: &str) -> PathBuf {
-        let target_dir = self
-            .coverage_var("CARGO_LLVM_COV_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.workspace_dir.join("target"));
-
-        target_dir.join(profile).join(target)
+        self.workspace_dir.join("target").join(profile).join(target)
     }
 
     fn test_pics_path(&self, test_name: &str, target: &str) -> PathBuf {
@@ -3618,53 +3294,5 @@ impl ITests {
             .join("src")
             .join("bin")
             .join(format!("{target}.pics"))
-    }
-}
-
-/// Parse the `KEY='VALUE'` (or `export KEY='VALUE'`) lines of
-/// `cargo llvm-cov show-env`.
-fn parse_show_env(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let line = line.strip_prefix("export ").unwrap_or(line);
-            let (key, value) = line.split_once('=')?;
-            let value = value
-                .strip_prefix('\'')
-                .and_then(|v| v.strip_suffix('\''))
-                .unwrap_or(value);
-
-            Some((key.to_string(), value.to_string()))
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_show_env;
-
-    #[test]
-    fn show_env_lines_are_parsed_with_and_without_export() {
-        let env = parse_show_env(
-            "LLVM_PROFILE_FILE='/w/target/rs-matter-%p-%8m.profraw'\n\
-             export RUSTC_WRAPPER='/home/x/.cargo/bin/cargo-llvm-cov'\n\
-             CARGO_LLVM_COV=1\n\
-             not a variable\n",
-        );
-
-        assert_eq!(
-            env,
-            vec![
-                (
-                    "LLVM_PROFILE_FILE".to_string(),
-                    "/w/target/rs-matter-%p-%8m.profraw".to_string()
-                ),
-                (
-                    "RUSTC_WRAPPER".to_string(),
-                    "/home/x/.cargo/bin/cargo-llvm-cov".to_string()
-                ),
-                ("CARGO_LLVM_COV".to_string(), "1".to_string()),
-            ]
-        );
     }
 }

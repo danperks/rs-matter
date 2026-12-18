@@ -16,15 +16,14 @@
  */
 
 //! A variation of the sample Ethernet Matter On/Off Light device
-//! where `rs-matter` is built with the `send-sync` feature enabled, which makes `rs-matter` futures
+//! where `rs-matter` is built with the `sync-mutex` feature enabled, which makes `rs-matter` futures
 //! `Send` and allows those to be scheduled in a work-stealing executor.
 //!
-//! The futures are spawned on an `async-executor` executor, which runs on several threads.
+//! NOTE: Work-stealing execution with `rs-matter` is NOT ready yet!
 
 use std::net::UdpSocket;
 
-use rand::rngs::StdRng;
-use rand::Rng;
+use rand::{Rng, TryCryptoRng, TryRng};
 
 use rs_matter::crypto::backend::rustcrypto::RustCrypto;
 use rs_matter::crypto::Crypto;
@@ -34,16 +33,17 @@ use rs_matter::dm::clusters::desc::{self, ClusterHandler as _, DescHandler};
 use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::dm::devices::DEV_TYPE_ON_OFF_LIGHT;
 use rs_matter::dm::endpoints::{self, EthSysHandler};
+use rs_matter::dm::networks::eth::EthNetwork;
 use rs_matter::dm::networks::SysNetifs;
 use rs_matter::dm::{Async, Dataver, Endpoint, FnMatcher, Node};
 use rs_matter::error::Error;
-use rs_matter::im::{InteractionModel, InteractionModelState};
+use rs_matter::im::{EthInteractionModelState, InteractionModel};
 use rs_matter::pairing::qr::QrTextType;
 use rs_matter::pairing::DiscoveryCapabilities;
 use rs_matter::persist::DirKvBlobStore;
 use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
-use rs_matter::transport::MatterBuffers;
+use rs_matter::transport::exchange::MatterBuffers;
 use rs_matter::transport::MATTER_SOCKET_BIND_ADDR;
 use rs_matter::utils::init::InitMaybeUninit;
 use rs_matter::{clusters, devices, handler_chain_type, root_endpoint, Matter, MATTER_PORT};
@@ -53,11 +53,8 @@ use static_cell::StaticCell;
 #[path = "../common/mdns.rs"]
 mod mdns;
 
-/// The number of responder handlers, and of busy responder handlers.
-const HANDLERS: usize = 4;
-
 type AppDmHandler<'a> = handler_chain_type!(
-    FnMatcher => Async<on_off::HandlerAdaptor<on_off::OnOffHandler<'a, TestOnOffDeviceLogic, NoLevelControl>>>,
+    FnMatcher => on_off::HandlerAsyncAdaptor<on_off::OnOffHandler<'a, TestOnOffDeviceLogic, NoLevelControl>>,
     FnMatcher => Async<desc::HandlerAdaptor<DescHandler<'a>>>
     | EthSysHandler<'a>
 );
@@ -67,8 +64,8 @@ type AppDmHandler<'a> = handler_chain_type!(
 // as well as just allocating the objects on-stack or on the heap.
 static MATTER: StaticCell<Matter> = StaticCell::new();
 static BUFFERS: StaticCell<MatterBuffers> = StaticCell::new();
-static STATE: StaticCell<InteractionModelState> = StaticCell::new();
-static CRYPTO: StaticCell<RustCrypto<'static, StdRng>> = StaticCell::new();
+static STATE: StaticCell<EthInteractionModelState> = StaticCell::new();
+static CRYPTO: StaticCell<RustCrypto<'static, FakeRng>> = StaticCell::new();
 
 fn main() -> Result<(), Error> {
     env_logger::init_from_env(
@@ -88,8 +85,8 @@ fn main() -> Result<(), Error> {
     // Create the transport buffers
     let buffers = &*BUFFERS.uninit().init_with(MatterBuffers::init());
 
-    // Create the data model state (subscriptions, events).
-    let state = STATE.init(InteractionModelState::new());
+    // Create the data model state (subscriptions, events, network store).
+    let state = STATE.init(EthInteractionModelState::new(EthNetwork::new_default()));
 
     // Bind the KV access object (the KV scratch buffer lives in `Matter`).
     let kv = matter.kv(store);
@@ -98,7 +95,7 @@ fn main() -> Result<(), Error> {
     matter.startup(&kv)?;
 
     // Create the crypto instance
-    let crypto = &*CRYPTO.init(RustCrypto::new(rand::make_rng(), DAC_PRIVKEY));
+    let crypto = &*CRYPTO.init(RustCrypto::new(FakeRng, DAC_PRIVKEY));
 
     let mut rand = crypto.rand()?;
 
@@ -106,7 +103,6 @@ fn main() -> Result<(), Error> {
     let on_off_handler = on_off::OnOffHandler::new_standalone(
         Dataver::new_rand(&mut rand),
         1,
-        rs_matter::persist::VENDOR_KEYS_START + 0x10,
         TestOnOffDeviceLogic::new(true),
     );
 
@@ -115,7 +111,7 @@ fn main() -> Result<(), Error> {
         matter,
         crypto,
         buffers,
-        (NODE, data_model(matter, rand, on_off_handler)),
+        (NODE, data_model(rand, on_off_handler)),
         &kv,
         state,
     );
@@ -128,13 +124,20 @@ fn main() -> Result<(), Error> {
     // All other subscription requests will be turned down with "resource exhausted"
     let responder = DefaultResponder::new(&im);
 
+    // Run the responder with up to 4 handlers (i.e. 4 exchanges can be handled simultaneously)
+    // Clients trying to open more exchanges than the ones currently running will get "I'm busy, please try again later"
+    #[allow(unused)]
+    let respond = responder.run::<4, 4>();
+
     // Run the background job of the data model
+    #[allow(unused)]
     let im_job = im.run();
 
     // Create, load and run the persister
     let socket = async_io::Async::<UdpSocket>::bind(MATTER_SOCKET_BIND_ADDR)?;
 
     // Run the Matter and mDNS transports
+    #[allow(unused)]
     let mdns = mdns::run_mdns(matter, crypto);
     let transport = matter.run(crypto, &socket, &socket, &socket);
 
@@ -151,32 +154,45 @@ fn main() -> Result<(), Error> {
     let executor = async_executor::Executor::new();
 
     executor.spawn(transport).detach();
-    executor.spawn(mdns).detach();
-    executor.spawn(im_job).detach();
+    // TODO: Now also fails with "lifetime not general enough"
+    // executor.spawn(mdns).detach();
 
-    // Each responder handler is a task of its own, so that the executor can run several of them at
-    // once on different threads: `HANDLERS` handlers answer the exchanges (i.e. that many exchanges
-    // can be handled simultaneously), and `HANDLERS` more answer "I'm busy, please try again later"
-    // to the exchanges the first ones do not take in time.
-    for handler_id in 0..HANDLERS {
-        executor
-            .spawn(responder.responder().handle(handler_id))
-            .detach();
-        executor
-            .spawn(responder.busy_responder().handle(handler_id))
-            .detach();
-    }
+    // NOTE: Commented out because compiling this line blocks forever
+    //executor.spawn(im_job).detach();
 
-    // Run the executor on several threads, which take over each other's tasks when idle
-    let threads = std::thread::available_parallelism().map_or(2, |threads| threads.get());
+    // NOTE: Commented out because compiling this line spits out the following errors:
+    // (Likely, we are experiencing https://github.com/rust-lang/rust/issues/64552)
+    //
+    // ```
+    // error: implementation of `Crypto` is not general enough
+    //    --> examples/src/bin/onoff_light_work_stealing.rs:207:5
+    //     |
+    // 207 |     executor.spawn(respond).detach();
+    //     |     ^^^^^^^^^^^^^^^^^^^^^^^ implementation of `Crypto` is not general enough
+    //     |
+    //     = note: `Crypto` would have to be implemented for the type `&'0 &RustCrypto<'_, FakeRng>`, for any lifetime `'0`...
+    //     = note: ...but `Crypto` is actually implemented for the type `&'1 &RustCrypto<'_, FakeRng>`, for some specific lifetime `'1`
+    //
+    // error: implementation of `Send` is not general enough
+    //    --> examples/src/bin/onoff_light_work_stealing.rs:219:5
+    //     |
+    // 219 |     executor.spawn(respond).detach();
+    //     |     ^^^^^^^^^^^^^^^^^^^^^^^ implementation of `Send` is not general enough
+    //     |
+    //     = note: `Send` would have to be implemented for the type `&Notification`
+    //     = note: ...but `Send` is actually implemented for the type `&'0 Notification`, for some specific lifetime `'0`
+    // error: implementation of `Send` is not general enough
+    //    --> examples/src/bin/onoff_light_work_stealing.rs:229:5
+    //     |
+    // 229 |     executor.spawn(respond).detach();
+    //     |     ^^^^^^^^^^^^^^^^^^^^^^^ implementation of `Send` is not general enough
+    //     |
+    //     = note: `Send` would have to be implemented for the type `&Responder<'_, ChainedExchangeHandler<&InteractionModel<'_, 15, 0, &RustCrypto<'_, FakeRng>, PooledBuffers<10, heapless::vec::Vec<u8, 1583>>, (Node<'_>, ChainedHandler<FnMatcher, rs_matter::dm::clusters::net_comm::HandlerAsyncAdaptor<NetCommHandler<'_, EthNetCtl>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::eth_diag::HandlerAdaptor<EthDiagHandler>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::gen_diag::HandlerAdaptor<GenDiagHandler<'_>>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::desc::HandlerAdaptor<DescHandler<'_>>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::basic_info::HandlerAdaptor<BasicInfoHandler>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::gen_comm::HandlerAdaptor<GenCommHandler<'_>>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::adm_comm::HandlerAdaptor<AdminCommHandler>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::noc::HandlerAdaptor<NocHandler>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::acl::HandlerAdaptor<AclHandler>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::grp_key_mgmt::HandlerAdaptor<GrpKeyMgmtHandler>>, ChainedHandler<FnMatcher, rs_matter::dm::clusters::app::on_off::HandlerAsyncAdaptor<OnOffHandler<'_, TestOnOffDeviceLogic, NoLevelControl>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::desc::HandlerAdaptor<DescHandler<'_>>>, EmptyHandler>>>>>>>>>>>>)>, SecureChannel<'_, &&RustCrypto<'_, FakeRng>>>>`
+    //     = note: ...but `Send` is actually implemented for the type `&'0 Responder<'_, ChainedExchangeHandler<&InteractionModel<'_, 15, 0, &RustCrypto<'_, FakeRng>, PooledBuffers<10, heapless::vec::Vec<u8, 1583>>, (Node<'_>, ChainedHandler<FnMatcher, rs_matter::dm::clusters::net_comm::HandlerAsyncAdaptor<NetCommHandler<'_, EthNetCtl>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::eth_diag::HandlerAdaptor<EthDiagHandler>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::gen_diag::HandlerAdaptor<GenDiagHandler<'_>>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::desc::HandlerAdaptor<DescHandler<'_>>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::basic_info::HandlerAdaptor<BasicInfoHandler>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::gen_comm::HandlerAdaptor<GenCommHandler<'_>>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::adm_comm::HandlerAdaptor<AdminCommHandler>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::noc::HandlerAdaptor<NocHandler>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::acl::HandlerAdaptor<AclHandler>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::grp_key_mgmt::HandlerAdaptor<GrpKeyMgmtHandler>>, ChainedHandler<FnMatcher, rs_matter::dm::clusters::app::on_off::HandlerAsyncAdaptor<OnOffHandler<'_, TestOnOffDeviceLogic, NoLevelControl>>, ChainedHandler<FnMatcher, rs_matter::dm::Async<rs_matter::dm::clusters::desc::HandlerAdaptor<DescHandler<'_>>>, EmptyHandler>>>>>>>>>>>>)>, SecureChannel<'_, &&RustCrypto<'_, FakeRng>>>>`, for some specific lifetime `'0`
+    //```
+    //executor.spawn(respond).detach();
 
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                futures_lite::future::block_on(executor.run(core::future::pending::<()>()))
-            });
-        }
-    });
+    futures_lite::future::block_on(executor.run(core::future::pending::<()>()));
 
     Ok(())
 }
@@ -196,19 +212,40 @@ const NODE: Node<'static> = Node {
 /// The Data Model handler + meta-data for our Matter device.
 /// The handler is the root endpoint 0 handler plus the on-off handler and its descriptor.
 fn data_model<'a>(
-    matter: &'a Matter<'a>,
     mut rand: impl Rng + Copy,
     on_off: on_off::OnOffHandler<'a, TestOnOffDeviceLogic, NoLevelControl>,
 ) -> AppDmHandler<'a> {
     endpoints::EthSysHandlerBuilder::new()
         .netif_diag(&SysNetifs)
-        .build(matter, rand)
+        .build(rand)
         .chain(
             |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
             Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
         )
         .chain(
             |e, c| e == 1 && c == TestOnOffDeviceLogic::CLUSTER.id,
-            Async(on_off::HandlerAdaptor(on_off)),
+            on_off::HandlerAsyncAdaptor(on_off),
         )
 }
+
+// For now, as `thread_rng` is not `Send`
+struct FakeRng;
+
+impl TryRng for FakeRng {
+    type Error = std::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(0)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(0)
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        dest.fill(0);
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for FakeRng {}

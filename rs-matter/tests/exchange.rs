@@ -20,6 +20,8 @@
 #[allow(dead_code)]
 mod common;
 
+use embassy_futures::select::{select, Either};
+use embassy_time::{Duration, Timer};
 use log::info;
 
 use rs_matter::crypto::{test_only_crypto, Crypto};
@@ -31,9 +33,8 @@ use rs_matter::sc::{OpCode, SecureChannel, PROTO_ID_SECURE_CHANNEL};
 use rs_matter::tlv::{OctetStr, TLVTag, TLVWrite, ToTLV};
 use rs_matter::transport::exchange::{Exchange, MessageMeta};
 use rs_matter::transport::network::{Address, NoNetwork};
-use rs_matter::utils::futures::{select, Coalesce, Either};
-use rs_matter::utils::timers::{Duration, Timer};
 
+use rs_matter::utils::select::Coalesce;
 use rs_matter::Matter;
 
 use crate::common::{
@@ -66,7 +67,7 @@ fn test_plaintext_exchange_over_udp() {
             .unwrap();
 
         // Device side: transport + SecureChannel responder (handles PBKDFParamRequest)
-        let sc = SecureChannel::new(&device_matter, &crypto, &());
+        let sc = SecureChannel::new(&crypto, &());
         let responder = Responder::new("device", sc, &device_matter, 0);
 
         let device_fut = async {
@@ -97,7 +98,7 @@ async fn run_exchange_flow<C: Crypto>(
 ) -> Result<(), Error> {
     info!("Creating unsecured session and initiating exchange...");
 
-    let mut exchange = Exchange::initiate_plaintext(matter.transport(), crypto, peer_addr).await?;
+    let mut exchange = Exchange::initiate_plaintext(matter, crypto, peer_addr).await?;
 
     info!("Exchange initiated: {}", exchange.id());
     info!("Sending PBKDFParamRequest...");

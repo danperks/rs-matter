@@ -22,6 +22,10 @@
 
 use core::pin::pin;
 
+use std::net::UdpSocket;
+
+use embassy_futures::select::select4;
+
 use rand::Rng;
 
 use rs_matter::crypto::{default_crypto, Crypto};
@@ -31,105 +35,119 @@ use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::groups::{self, ClusterHandler as _};
 use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::dm::devices::{DEV_TYPE_AGGREGATOR, DEV_TYPE_BRIDGED_NODE, DEV_TYPE_ON_OFF_LIGHT};
-use rs_matter::dm::endpoints::ROOT_ENDPOINT_ID;
+use rs_matter::dm::endpoints;
+use rs_matter::dm::networks::eth::EthNetwork;
 use rs_matter::dm::networks::SysNetifs;
 use rs_matter::dm::{
-    Async, Cluster, DataModel, Dataver, EmptyHandler, Endpoint, InvokeContext, Node, ReadContext,
+    Async, Cluster, DataModel, Dataver, Endpoint, InvokeContext, Node, ReadContext,
 };
 use rs_matter::error::Error;
+use rs_matter::im::{EthInteractionModelState, InteractionModel};
+use rs_matter::pairing::qr::QrTextType;
+use rs_matter::pairing::DiscoveryCapabilities;
 use rs_matter::persist::DirKvBlobStore;
+use rs_matter::respond::DefaultResponder;
+use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
 use rs_matter::tlv::{TLVBuilderParent, Utf8StrBuilder};
-use rs_matter::{clusters, devices, root_endpoint, with, Matter};
+use rs_matter::transport::exchange::MatterBuffers;
+use rs_matter::transport::MATTER_SOCKET_BIND_ADDR;
+use rs_matter::utils::select::Coalesce;
+use rs_matter::{clusters, devices, root_endpoint, with, Matter, MATTER_PORT};
 
 pub use rs_matter::dm::clusters::decl::bridged_device_basic_information::{
     self, ClusterHandler as _, KeepActiveRequest,
 };
 
-use rs_matter::dm::networks::eth::EthNetwork;
-use rs_matter::stack::eth::PreexistingEthernet;
-use rs_matter::stack::net::std::StdNetStack;
-use rs_matter::stack::MatterStack;
-use rs_matter::utils::init::InitMaybeUninit;
-
-use static_cell::StaticCell;
-
 #[path = "../common/mdns.rs"]
 mod mdns;
-
-/// The bump allocator size of the stack, in bytes.
-///
-/// If it is not enough, the stack panics while it starts. The futures of an
-/// unoptimized build are much bigger than those of an optimized one.
-const BUMP_SIZE: usize = 32 * 1024;
-
-/// The stack is allocated statically to avoid program stack blowups.
-static MATTER_STACK: StaticCell<MatterStack<BUMP_SIZE, EthNetwork>> = StaticCell::new();
 
 fn main() -> Result<(), Error> {
     env_logger::init_from_env(
         env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
     );
 
-    let stack = MATTER_STACK.uninit().init_with(MatterStack::init(
-        &TEST_DEV_DET,
-        TEST_DEV_COMM,
-        &TEST_DEV_ATT,
-    ));
+    // Create the Matter object
+    let matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, MATTER_PORT);
 
     // Persistence
-    let mut store = DirKvBlobStore::new_default();
+    let store = DirKvBlobStore::new_default();
+
+    // Create the transport buffers
+    let buffers: MatterBuffers = MatterBuffers::new();
+
+    // Create the data model state (subscriptions, events, network store).
+    let state: EthInteractionModelState = EthInteractionModelState::new(EthNetwork::new_default());
+
+    // Bind the KV access object (the KV scratch buffer lives in `Matter`).
+    let kv = matter.kv(store);
+
+    // Re-hydrate the `Matter` instance (fabrics, basic info, RTC).
+    matter.startup(&kv)?;
 
     // Create the crypto instance
     let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
 
     let mut rand = crypto.rand()?;
 
-    // Re-hydrate the persisted state. If the device is not commissioned yet, this also
-    // prints the QR text and code to the console and enables basic commissioning.
-    futures_lite::future::block_on(stack.startup(&crypto, &mut store))?;
-
-    // Bind the KV access object (the KV scratch buffer lives in `Matter`).
-    let kv = stack.kv(store);
-
     // Our on-off clusters
     let on_off_handler_ep2 = on_off::OnOffHandler::new_standalone(
         Dataver::new_rand(&mut rand),
         2,
-        rs_matter::persist::VENDOR_KEYS_START + 0x10,
         TestOnOffDeviceLogic::new(false),
     );
     let on_off_handler_ep3 = on_off::OnOffHandler::new_standalone(
         Dataver::new_rand(&mut rand),
         3,
-        rs_matter::persist::VENDOR_KEYS_START + 0x11,
         TestOnOffDeviceLogic::new(false),
     );
 
-    // Run the stack, which adds the operational network clusters of endpoint 0 by itself
-    let matter = pin!(stack.run_eth(
-        PreexistingEthernet::new(
-            // The UDP sockets of the node
-            StdNetStack::new(),
-            // The network interfaces of the host
-            SysNetifs,
-            // No Ethernet diagnostics to report
-            &(),
-            mdns::create_mdns(),
-        ),
+    // Create the Data Model instance
+    let im = InteractionModel::new(
+        &matter,
         &crypto,
-        data_model(
-            stack.matter(),
-            rand,
-            &on_off_handler_ep2,
-            &on_off_handler_ep3
-        ),
-        kv,
-        // No user task to run
-        (),
-    ));
+        &buffers,
+        data_model(rand, &on_off_handler_ep2, &on_off_handler_ep3),
+        &kv,
+        &state,
+    );
+
+    // Bring the Data Model to its operational state: re-hydrate its persisted
+    // state and deliver the `Startup` lifecycle op to all cluster handlers.
+    futures_lite::future::block_on(im.startup())?;
+
+    // Create a default responder capable of handling up to 3 subscriptions
+    // All other subscription requests will be turned down with "resource exhausted"
+    let responder = DefaultResponder::new(&im);
+
+    // Run the responder with up to 4 handlers (i.e. 4 exchanges can be handled simultaneously)
+    // Clients trying to open more exchanges than the ones currently running will get "I'm busy, please try again later"
+    let mut respond = pin!(responder.run::<4, 4>());
+
+    // Run the background job of the data model
+    let mut im_job = pin!(im.run());
+
+    // Create the Matter UDP socket
+    let socket = async_io::Async::<UdpSocket>::bind(MATTER_SOCKET_BIND_ADDR)?;
+
+    // Run the Matter and mDNS transports
+    let mut mdns = pin!(mdns::run_mdns(&matter, &crypto));
+    let mut transport = pin!(matter.run(&crypto, &socket, &socket, &socket));
+
+    if !matter.has_fabrics() {
+        // If the device is not commissioned yet, print the QR text and code to the console
+        // and enable basic commissioning
+
+        matter.print_standard_qr_text(DiscoveryCapabilities::IP)?;
+        matter.print_standard_qr_code(QrTextType::Unicode, DiscoveryCapabilities::IP)?;
+
+        matter.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS, &crypto, &())?;
+    }
+
+    // Combine all async tasks in a single one
+    let all = select4(&mut transport, &mut mdns, &mut respond, &mut im_job).coalesce();
 
     // Run with a simple `block_on`. Any local executor would do.
-    futures_lite::future::block_on(matter)
+    futures_lite::future::block_on(all)
 }
 
 /// The Node meta-data describing our Matter device.
@@ -154,7 +172,7 @@ const NODE: Node<'static> = Node {
         // The Matter Bridge needs to declare as many endpoints as there are bridged devices.
         // If the bridged devices can vary over time, rather than using a static `Node`
         // definition, one could use an `(Async)MetaData` implementation that returns a node
-        // which references the endpoints off from a `Vec` or a `rs_matter::utils::storage::Vec`.
+        // which references the endpoints off from a `Vec` or a `heapless::Vec`.
         Endpoint::new(
             2,
             devices!(DEV_TYPE_ON_OFF_LIGHT, DEV_TYPE_BRIDGED_NODE),
@@ -184,22 +202,15 @@ const NODE: Node<'static> = Node {
 
 /// The Data Model handler + meta-data for our Matter Bridge.
 fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
-    matter: &'a Matter<'a>,
     mut rand: impl Rng + Copy,
     on_off_ep2: &'a on_off::OnOffHandler<'a, OH, LH>,
     on_off_ep3: &'a on_off::OnOffHandler<'a, OH, LH>,
 ) -> impl DataModel + 'a {
     (
         NODE,
-        EmptyHandler
-            .chain(
-                |e, _| e == ROOT_ENDPOINT_ID,
-                Async(MatterStack::<0, EthNetwork>::root_handler(
-                    matter,
-                    &(),
-                    rand,
-                )),
-            )
+        endpoints::EthSysHandlerBuilder::new()
+            .netif_diag(&SysNetifs)
+            .build(rand)
             // The next chain is the handler for the "aggregator" endpoint 1.
             //
             // Note how the descriptor cluster is a bit different compared to the normal ones.
@@ -229,11 +240,11 @@ fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
             )
             .chain(
                 |e, c| e == 2 && c == groups::GroupsHandler::CLUSTER.id,
-                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter).adapt()),
+                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == 2 && c == TestOnOffDeviceLogic::CLUSTER.id,
-                Async(on_off::HandlerAdaptor(on_off_ep2)),
+                on_off::HandlerAsyncAdaptor(on_off_ep2),
             )
             .chain(
                 |e, c| e == 2 && c == BridgedHandler::CLUSTER.id,
@@ -245,11 +256,11 @@ fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
             )
             .chain(
                 |e, c| e == 3 && c == groups::GroupsHandler::CLUSTER.id,
-                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter).adapt()),
+                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == 3 && c == TestOnOffDeviceLogic::CLUSTER.id,
-                Async(on_off::HandlerAdaptor(on_off_ep3)),
+                on_off::HandlerAsyncAdaptor(on_off_ep3),
             )
             .chain(
                 |e, c| e == 3 && c == BridgedHandler::CLUSTER.id,

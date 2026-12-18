@@ -166,7 +166,7 @@ fn attr_reads_trait(cluster: &Cluster, context: &IdlGenerateContext) -> TokenStr
             pub fn #method_name(
                 self,
                 endpoint: #krate::dm::EndptId,
-            ) -> Result<Self, #krate::tlv::TlvError> {
+            ) -> Result<Self, #krate::error::Error> {
                 let array = self.array
                     .push()?
                     .endpoint(endpoint)?
@@ -214,7 +214,7 @@ fn attr_reads_trait(cluster: &Cluster, context: &IdlGenerateContext) -> TokenStr
             #(#attr_methods)*
 
             /// Close the wrapped array and return its parent.
-            pub fn end(self) -> Result<P, #krate::tlv::TlvError> {
+            pub fn end(self) -> Result<P, #krate::error::Error> {
                 self.array.end()
             }
         }
@@ -300,7 +300,7 @@ fn attr_writes_trait(
                 pub fn #method_name(
                     self,
                     endpoint: #krate::dm::EndptId,
-                ) -> Result<#ty, #krate::tlv::TlvError> {
+                ) -> Result<#ty, #krate::error::Error> {
                     self.array
                         .push()?
                         .path(endpoint, #cluster_code, #attr_code)?
@@ -313,19 +313,17 @@ fn attr_writes_trait(
                     self,
                     endpoint: #krate::dm::EndptId,
                     value: #ty,
-                ) -> Result<Self, #krate::tlv::TlvError> {
+                ) -> Result<Self, #krate::error::Error> {
                     let array = self.array
                         .push()?
                         .path(endpoint, #cluster_code, #attr_code)?
-                        .data(|w| {
-                            #krate::tlv::ToTLV::to_tlv(
-                                &value,
-                                &#krate::tlv::TLVTag::Context(
-                                    #krate::im::AttrDataTag::Data as u8,
-                                ),
-                                w,
-                            )
-                        })?
+                        .data(|w| #krate::tlv::ToTLV::to_tlv(
+                            &value,
+                            &#krate::tlv::TLVTag::Context(
+                                #krate::im::AttrDataTag::Data as u8,
+                            ),
+                            w,
+                        ))?
                         .end()?;
                     Ok(Self { array })
                 }
@@ -372,7 +370,7 @@ fn attr_writes_trait(
             #(#attr_methods)*
 
             /// Close the wrapped array and return its parent.
-            pub fn end(self) -> Result<P, #krate::tlv::TlvError> {
+            pub fn end(self) -> Result<P, #krate::error::Error> {
                 self.array.end()
             }
         }
@@ -443,7 +441,7 @@ fn cmd_requests_trait(cluster: &Cluster, context: &IdlGenerateContext) -> TokenS
                             >,
                             0,
                         >,
-                        #krate::tlv::TlvError,
+                        #krate::error::Error,
                     > {
                         self.array
                             .push()?
@@ -457,7 +455,7 @@ fn cmd_requests_trait(cluster: &Cluster, context: &IdlGenerateContext) -> TokenS
                     pub fn #method_name(
                         self,
                         endpoint: #krate::dm::EndptId,
-                    ) -> Result<Self, #krate::tlv::TlvError> {
+                    ) -> Result<Self, #krate::error::Error> {
                         use #krate::tlv::TLVWrite;
                         let array = self.array
                             .push()?
@@ -514,7 +512,7 @@ fn cmd_requests_trait(cluster: &Cluster, context: &IdlGenerateContext) -> TokenS
             #(#cmd_methods)*
 
             /// Close the wrapped array and return its parent.
-            pub fn end(self) -> Result<P, #krate::tlv::TlvError> {
+            pub fn end(self) -> Result<P, #krate::error::Error> {
                 self.array.end()
             }
         }
@@ -577,13 +575,13 @@ fn cmd_responses_trait(cluster: &Cluster, context: &IdlGenerateContext) -> Token
         let cmd_code = Literal::u32_unsuffixed(cmd.code as u32);
 
         if cmd.output == NO_RESPONSE {
-            // DefaultSuccess: iterator of (EndptId, Result<(), ImError>)
+            // DefaultSuccess: iterator of (EndptId, Result<(), Error>)
             quote!(
                 pub fn #method_name(
                     &self,
                 ) -> impl Iterator<Item = (
                     #krate::dm::EndptId,
-                    Result<(), #krate::im::ImError>,
+                    Result<(), #krate::error::Error>,
                 )> + '_ {
                     self.resp.statuses(#cluster_code, #cmd_code)
                 }
@@ -595,7 +593,7 @@ fn cmd_responses_trait(cluster: &Cluster, context: &IdlGenerateContext) -> Token
                     &self,
                 ) -> impl Iterator<Item = (
                     #krate::dm::EndptId,
-                    Result<#resp_ty<'a>, #krate::im::ImError>,
+                    Result<#resp_ty<'a>, #krate::error::Error>,
                 )> + use<'_, 'a, 'r> {
                     self.resp.responses::<#resp_ty<'a>>(#cluster_code, #cmd_code)
                 }
@@ -712,7 +710,7 @@ fn attr_responses_trait(
                 &self,
             ) -> impl Iterator<Item = (
                 #krate::dm::EndptId,
-                Result<#value_ty, #krate::im::ImError>,
+                Result<#value_ty, #krate::error::Error>,
             )> + use<'_, 'a, 'r> {
                 self.resp.attrs::<#value_ty>(#cluster_code, #attr_code)
             }
@@ -798,7 +796,7 @@ fn write_responses_trait(cluster: &Cluster, context: &IdlGenerateContext) -> Tok
                 &self,
             ) -> impl Iterator<Item = (
                 #krate::dm::EndptId,
-                Result<(), #krate::im::ImError>,
+                Result<(), #krate::error::Error>,
             )> + '_ {
                 self.resp.statuses(#cluster_code, #attr_code)
             }
@@ -850,18 +848,18 @@ fn write_responses_trait(cluster: &Cluster, context: &IdlGenerateContext) -> Tok
     )
 }
 
-/// Emit the high-level `<ClusterName>Client` trait + blanket impl
-/// on every `ImClient`. One method per command / attribute, hiding
+/// Emit the high-level `<ClusterName>Client<'a>` trait + blanket impl
+/// on [`Exchange<'a>`]. One method per command / attribute, hiding
 /// the full IM transaction (sender, retransmit loop, response chunk
 /// iteration, status-only handling) behind a single async call.
 ///
 /// Output shape, per cluster:
 ///
 /// ```ignore
-/// pub trait <ClusterName>Client: ImClient {
+/// pub trait <ClusterName>Client<'a>: ImClient<'a> {
 ///     // DefaultSuccess command, parameterized:
 ///     async fn <cluster>_<cmd><F>(self, ep: EndptId, request: F) -> Result<(), Error>
-///     where F: FnMut(<Cmd>RequestBuilder<...>) -> Result<<parent>, TlvError>;
+///     where F: FnMut(<Cmd>RequestBuilder<...>) -> Result<<parent>, Error>;
 ///
 ///     // DefaultSuccess command, empty-request:
 ///     async fn <cluster>_<cmd>(self, ep: EndptId) -> Result<(), Error>;
@@ -872,7 +870,7 @@ fn write_responses_trait(cluster: &Cluster, context: &IdlGenerateContext) -> Tok
 ///     // Scalar attribute write:
 ///     async fn <cluster>_<attr>_write(self, ep: EndptId, value: T) -> Result<(), Error>;
 /// }
-/// impl<T: ImClient> <ClusterName>Client for T {}
+/// impl<'a> <ClusterName>Client<'a> for Exchange<'a> {}
 /// ```
 ///
 /// Commands that return a real `*Response` struct (i.e. `cmd.output
@@ -913,8 +911,8 @@ fn client_trait(
     //   trailing `StatusResponse(Success)` ACK is sent before
     //   returning.
     // - Response-bearing: returns
-    //   `Result<<Output>Handle<_>, Error>`. The handle keeps the
-    //   transaction's RX buffer alive; the caller materialises the
+    //   `Result<<Output>Handle<'a>, Error>`. The handle keeps the
+    //   exchange's RX buffer alive; the caller materialises the
     //   borrowed response via `handle.response()?` and explicitly
     //   `.complete().await?`s to send the trailing `StatusResponse(Success)`.
     //
@@ -924,7 +922,7 @@ fn client_trait(
     // can safely parse one IB without iterating.
     //
     // Methods live on the per-cluster *view* struct
-    // (`<ClusterName>ClientView<T>`) rather than on the trait, so
+    // (`<ClusterName>ClientView<'a>`) rather than on the trait, so
     // IDE completion at `exchange.<cluster>().` shows only this
     // cluster's surface.
     let cmd_methods = cluster.commands.iter().map(|cmd| {
@@ -937,27 +935,20 @@ fn client_trait(
         let method_name = ident(&idl_field_name_to_rs_name(&cmd.id));
         let view_method_name = ident(&view_cmd_method_name(&cmd.id));
 
-        // A method without a response returns the future of a shared helper rather than
-        // being an `async fn`, as a state machine per method takes long to type-check.
-        let shape = |build: TokenStream| {
-            if cmd.output == NO_RESPONSE {
-                (
-                    quote!(),
-                    quote!(impl core::future::Future<Output = Result<(), T::Error>>),
-                    quote!(#krate::im::invoke_cmd(self.tx, None, #build)),
-                )
-            } else {
-                let handle = ident(&format!("{}Handle", cmd.output));
-                (
-                    quote!(async),
-                    quote!(Result<#handle<T::InvokeChunk>, T::Error>),
-                    quote!(
-                        let chunk = #krate::im::ImClient::invoke_with(self.tx, None, #build).await?;
-
-                        Ok(#handle { chunk })
-                    ),
-                )
-            }
+        let default_success = cmd.output == NO_RESPONSE;
+        let (return_ty, return_expr) = if default_success {
+            (
+                quote!(()),
+                quote!(
+                    while let Some(next) = chunk.complete().await? {
+                        chunk = next;
+                    }
+                    Ok(())
+                ),
+            )
+        } else {
+            let handle = ident(&format!("{}Handle", cmd.output));
+            (quote!(#handle<'a>), quote!(Ok(#handle { chunk })))
         };
 
         // For parameterized commands the closure takes the typed
@@ -978,35 +969,27 @@ fn client_trait(
         // `webrtc_prov::push_outbound` handles `take_offer_sdp`).
         if let Some(req_struct) = cmd.input.as_deref() {
             let req_builder = ident(&format!("{req_struct}Builder"));
-            let (asyncness, return_ty, body) = shape(quote!(move |msg| {
-                // `suppress_response` and `timed_request` are
-                // skipped — `InvReqBuilder` fills them in as
-                // `false` on the wire (the common-case
-                // default). The view step
-                // (`<cluster>_inv()`) is a no-op typed
-                // wrapper; `<cmd>(endpoint)` is the
-                // codegen-emitted push method on the view
-                // (possibly `cmd_<cmd>` if the IDL name
-                // collides with the view's exit `end()` —
-                // see `view_cmd_method_name`).
-                let view = msg.invoke_requests()?.#cmd_requests_entry();
-                let req_builder = view.#view_method_name(endpoint)?;
-                let cmd_data = request(req_builder)?;
-                cmd_data.end()?.end()?.end()
-            }));
-
+            // Successful-completion path uses `mut chunk` so the
+            // drain loop can rebind; handle-returning path doesn't
+            // mutate so we drop the `mut`. Quoting the binding lets
+            // each branch pick.
+            let chunk_binding = if default_success {
+                quote!(let mut chunk)
+            } else {
+                quote!(let chunk)
+            };
             quote!(
-                pub #asyncness fn #method_name<F>(
+                pub async fn #method_name<F>(
                     self,
                     endpoint: #krate::dm::EndptId,
                     mut request: F,
-                ) -> #return_ty
+                ) -> Result<#return_ty, #krate::error::Error>
                 where
                     F: FnMut(
                         #req_builder<
                             #krate::im::CmdDataBuilder<
                                 #krate::im::CmdDataArrayBuilder<
-                                    #krate::im::InvReqBuilder<T::InvokeSender, 3>,
+                                    #krate::im::InvReqBuilder<#krate::im::client::InvokeSender<'a>, 3>,
                                 >,
                                 2,
                             >,
@@ -1015,42 +998,68 @@ fn client_trait(
                     ) -> Result<
                         #krate::im::CmdDataBuilder<
                             #krate::im::CmdDataArrayBuilder<
-                                #krate::im::InvReqBuilder<T::InvokeSender, 3>,
+                                #krate::im::InvReqBuilder<#krate::im::client::InvokeSender<'a>, 3>,
                             >,
                             2,
                         >,
-                        #krate::tlv::TlvError,
-                    > + #krate::utils::sync::MaybeSend,
+                        #krate::error::Error,
+                    >,
                 {
+                    use #krate::im::client::ImClient as _ImClient;
                     use self::#cmd_requests_trait_name as _Cmds;
 
-                    #body
+                    #chunk_binding = _ImClient::invoke_with(self.exchange, None, |msg| {
+                        // `suppress_response` and `timed_request` are
+                        // skipped — `InvReqBuilder` fills them in as
+                        // `false` on the wire (the common-case
+                        // default). The view step
+                        // (`<cluster>_inv()`) is a no-op typed
+                        // wrapper; `<cmd>(endpoint)` is the
+                        // codegen-emitted push method on the view
+                        // (possibly `cmd_<cmd>` if the IDL name
+                        // collides with the view's exit `end()` —
+                        // see `view_cmd_method_name`).
+                        let view = msg.invoke_requests()?.#cmd_requests_entry();
+                        let req_builder = view.#view_method_name(endpoint)?;
+                        let cmd_data = request(req_builder)?;
+                        cmd_data.end()?.end()?.end()
+                    })
+                    .await?;
+
+                    #return_expr
                 }
             )
         } else {
-            let (asyncness, return_ty, body) = shape(quote!(move |msg| {
-                // `suppress_response` / `timed_request`
-                // skipped — see the parameterized branch.
-                // `.<cluster>_inv()` enters the cluster
-                // view; `.<cmd>(endpoint)?` pushes the
-                // empty-request command (possibly `cmd_<cmd>`
-                // on collision — see `view_cmd_method_name`);
-                // `.end()?` on the view closes the array.
-                msg.invoke_requests()?
-                    .#cmd_requests_entry()
-                    .#view_method_name(endpoint)?
-                    .end()?
-                    .end()
-            }));
-
+            let chunk_binding = if default_success {
+                quote!(let mut chunk)
+            } else {
+                quote!(let chunk)
+            };
             quote!(
-                pub #asyncness fn #method_name(
+                pub async fn #method_name(
                     self,
                     endpoint: #krate::dm::EndptId,
-                ) -> #return_ty {
+                ) -> Result<#return_ty, #krate::error::Error> {
+                    use #krate::im::client::ImClient as _ImClient;
                     use self::#cmd_requests_trait_name as _Cmds;
 
-                    #body
+                    #chunk_binding = _ImClient::invoke_with(self.exchange, None, |msg| {
+                        // `suppress_response` / `timed_request`
+                        // skipped — see the parameterized branch.
+                        // `.<cluster>_inv()` enters the cluster
+                        // view; `.<cmd>(endpoint)?` pushes the
+                        // empty-request command (possibly `cmd_<cmd>`
+                        // on collision — see `view_cmd_method_name`);
+                        // `.end()?` on the view closes the array.
+                        msg.invoke_requests()?
+                            .#cmd_requests_entry()
+                            .#view_method_name(endpoint)?
+                            .end()?
+                            .end()
+                    })
+                    .await?;
+
+                    #return_expr
                 }
             )
         }
@@ -1073,8 +1082,8 @@ fn client_trait(
         let resp_ty = ident(output);
         let handle_ty = ident(&format!("{output}Handle"));
         let handle_doc = Literal::string(&format!(
-            "Single-shot handle wrapping the Invoke response chunk of a `{output}` \
-             response. Holds the transaction's RX buffer alive; `response()` \
+            "Single-shot handle wrapping the [`InvokeRespChunk`] of a `{output}` \
+             response. Holds the exchange's RX buffer alive; `response()` \
              parses the embedded `CommandDataIB` into a borrowed \
              [`{output}`]. The trailing `StatusResponse(Success)` is sent \
              when the caller `.complete().await?`s the handle.\n\n\
@@ -1083,27 +1092,52 @@ fn client_trait(
         ));
         quote!(
             #[doc = #handle_doc]
-            pub struct #handle_ty<C> {
-                chunk: C,
+            pub struct #handle_ty<'a> {
+                chunk: #krate::im::client::InvokeRespChunk<'a>,
             }
 
-            impl<C: #krate::im::ImInvokeChunk> #handle_ty<C> {
+            impl<'a> #handle_ty<'a> {
                 /// Borrowed access to the parsed response. The returned
-                /// value points into the transaction's RX buffer, which
+                /// value points into the exchange's RX buffer, which
                 /// stays valid until this handle is dropped or
                 /// `.complete()`d.
-                pub fn response(&self) -> Result<#resp_ty<'_>, C::Error> {
-                    let resp = #krate::im::ImInvokeChunk::response(&self.chunk)?;
-
-                    #krate::im::cmd_response(resp).map_err(Into::into)
+                pub fn response(&self) -> Result<#resp_ty<'_>, #krate::error::Error> {
+                    let invoke_resp = self.chunk
+                        .response()?
+                        .ok_or(#krate::error::ErrorCode::InvalidData)?;
+                    let invoke_responses = invoke_resp
+                        .invoke_responses
+                        .as_ref()
+                        .ok_or(#krate::error::ErrorCode::InvalidData)?;
+                    let cmd_resp = invoke_responses
+                        .iter()
+                        .next()
+                        .ok_or(#krate::error::ErrorCode::InvalidData)?
+                        .map_err(|_| #krate::error::ErrorCode::InvalidData)?;
+                    match cmd_resp {
+                        #krate::im::CmdResp::Cmd(data) => {
+                            #krate::tlv::FromTLV::from_tlv(&data.data)
+                        }
+                        #krate::im::CmdResp::Status(s) => {
+                            Err(s.status
+                                .status
+                                .to_error_code()
+                                .unwrap_or(#krate::error::ErrorCode::Failure)
+                                .into())
+                        }
+                    }
                 }
 
                 /// Send the trailing `StatusResponse(Success)` and close
-                /// the transaction. Call this once after the borrowed
+                /// the exchange. Call this once after the borrowed
                 /// response is no longer needed. Forgetting it lets the
                 /// peer time out and resend — functional but wasteful.
-                pub fn complete(self) -> impl core::future::Future<Output = Result<(), C::Error>> {
-                    #krate::im::complete_invoke(self.chunk)
+                pub async fn complete(self) -> Result<(), #krate::error::Error> {
+                    let mut chunk = self.chunk;
+                    while let Some(next) = chunk.complete().await? {
+                        chunk = next;
+                    }
+                    Ok(())
                 }
             }
         )
@@ -1142,14 +1176,51 @@ fn client_trait(
         let attr_method = ident(&view_attr_method_name(&attr.field.field.id));
         let snake = idl_field_name_to_rs_name(&attr.field.field.id);
 
-        let read_build = quote!(move |msg| {
-            msg.attr_requests()?
-                .#attr_reads_entry()
-                .#attr_method(endpoint)?
-                .end()?
-                .fabric_filtered(true)?
-                .end()
-        });
+        let read_request = quote!(
+            use #krate::im::client::ImClient as _ImClient;
+            use self::#attr_reads_trait_name as _Reads;
+
+            let mut chunk = _ImClient::read_with(self.exchange, |msg| {
+                msg.attr_requests()?
+                    .#attr_reads_entry()
+                    .#attr_method(endpoint)?
+                    .end()?
+                    .fabric_filtered(true)?
+                    .end()
+            })
+            .await?;
+        );
+
+        // Decode the single attribute report from the current `chunk` into
+        // `value` (`Result<value_ty, Error>`); `AttrResp::Status` → `Err`.
+        // Shared between both flavours.
+        let decode_value = |value_ty: &TokenStream| {
+            quote!(
+                let resp = chunk.response()?;
+                let attr_reports = resp
+                    .attr_reports
+                    .as_ref()
+                    .ok_or(#krate::error::ErrorCode::InvalidData)?;
+                let attr_resp = attr_reports
+                    .iter()
+                    .next()
+                    .ok_or(#krate::error::ErrorCode::InvalidData)?
+                    .map_err(|_| #krate::error::ErrorCode::InvalidData)?;
+                let value: Result<#value_ty, #krate::error::Error> = match attr_resp {
+                    #krate::im::AttrResp::Data(data) => {
+                        #krate::tlv::FromTLV::from_tlv(&data.data)
+                    }
+                    #krate::im::AttrResp::Status(status) => {
+                        Err(status
+                            .status
+                            .status
+                            .to_error_code()
+                            .unwrap_or(#krate::error::ErrorCode::Failure)
+                            .into())
+                    }
+                };
+            )
+        };
 
         if is_non_scalar {
             let method_name = ident(&format!("{snake}_read_with"));
@@ -1170,6 +1241,7 @@ fn client_trait(
                 entities,
                 &krate,
             );
+            let decode = decode_value(&value_ty);
 
             quote!(
                 #[doc = "Read a non-scalar attribute (string, octet string, struct or list) \
@@ -1178,18 +1250,23 @@ fn client_trait(
                          returning the owned `R` that `f` produces (copy out what you need, \
                          e.g. `|v| v.map(|s| s.to_string())`). A non-served optional \
                          attribute surfaces as `Err` to `f`."]
-                pub fn #method_name<R>(
+                pub async fn #method_name<R>(
                     self,
                     endpoint: #krate::dm::EndptId,
-                    f: impl FnOnce(Result<#value_ty, #krate::im::ImError>) -> R,
-                ) -> impl core::future::Future<Output = Result<R, T::Error>> {
-                    use self::#attr_reads_trait_name as _Reads;
+                    f: impl FnOnce(Result<#value_ty, #krate::error::Error>) -> R,
+                ) -> Result<R, #krate::error::Error> {
+                    #read_request
 
-                    #krate::im::read_attr_with(self.tx, #read_build, move |data| {
-                        f(data.and_then(|data| {
-                            #krate::tlv::FromTLV::from_tlv(&data).map_err(Into::into)
-                        }))
-                    })
+                    let out = {
+                        #decode
+                        f(value)
+                    };
+
+                    // Drain any remaining chunks (sends trailing StatusResponse).
+                    while let Some(next) = chunk.complete().await? {
+                        chunk = next;
+                    }
+                    Ok(out)
                 }
             )
         } else {
@@ -1204,15 +1281,25 @@ fn client_trait(
                 entities,
                 &krate,
             );
+            let decode = decode_value(&value_ty);
 
             quote!(
-                pub fn #method_name(
+                pub async fn #method_name(
                     self,
                     endpoint: #krate::dm::EndptId,
-                ) -> impl core::future::Future<Output = Result<#value_ty, T::Error>> {
-                    use self::#attr_reads_trait_name as _Reads;
+                ) -> Result<#value_ty, #krate::error::Error> {
+                    #read_request
 
-                    #krate::im::read_attr(self.tx, #read_build)
+                    let value = {
+                        #decode
+                        value?
+                    };
+
+                    // Drain any remaining chunks (sends trailing StatusResponse).
+                    while let Some(next) = chunk.complete().await? {
+                        chunk = next;
+                    }
+                    Ok(value)
                 }
             )
         }
@@ -1245,28 +1332,52 @@ fn client_trait(
         ));
 
         Some(quote!(
-            pub fn #method_name(
+            pub async fn #method_name(
                 self,
                 endpoint: #krate::dm::EndptId,
                 value: #value_ty,
-            ) -> impl core::future::Future<Output = Result<(), T::Error>> {
+            ) -> Result<(), #krate::error::Error> {
+                use #krate::im::client::ImClient as _ImClient;
                 use self::#attr_writes_trait_name as _Writes;
 
-                #krate::im::write_attr(self.tx, None, move |msg| {
+                let handle = _ImClient::write_with(self.exchange, None, |msg| {
                     msg.write_requests()?
                         .#attr_writes_entry()
                         .#attr_method(endpoint, value.clone())?
                         .end()?
                         .end()
                 })
+                .await?;
+
+                // Inspect every per-attribute status. The high-level
+                // single-attribute write should normally produce one
+                // entry, but a WriteRequest can carry many AttrData
+                // entries and the peer returns a status per path; if
+                // ANY of them is non-Success, surface that as the
+                // error. `WriteResponse` itself is single-message —
+                // no chunking — so a single `response()` call is
+                // sufficient.
+                let resp = handle.response()?;
+                for status in resp.write_responses.iter() {
+                    let status = status?;
+                    if status.status.status != #krate::im::IMStatusCode::Success {
+                        return Err(status
+                            .status
+                            .status
+                            .to_error_code()
+                            .unwrap_or(#krate::error::ErrorCode::Failure)
+                            .into());
+                    }
+                }
+                Ok(())
             }
         ))
     });
 
     let trait_doc = Literal::string(&format!(
         "Single-shot IM-client convenience trait for the `{cluster_id}` cluster. \
-         `use` this trait to call `.{snake}()` on any \
-         [`{krate}::im::ImClient`], such as an exchange; the returned \
+         `use` this trait to call `.{snake}()` on an \
+         [`{krate}::transport::exchange::Exchange`]; the returned \
          [`{view}`] exposes one method per command and per attribute. \
          Scalar attributes get a by-value `<attr>_read(endpoint)`; \
          non-scalar ones (string/octet/struct/list, whose value borrows \
@@ -1277,10 +1388,10 @@ fn client_trait(
          and status-only handling are all baked in. DefaultSuccess \
          commands return `Result<(), Error>` and drain the response \
          internally; response-bearing commands return \
-         `Result<<RespStruct>Handle<_>, Error>` — the handle keeps \
+         `Result<<RespStruct>Handle<'a>, Error>` — the handle keeps \
          the RX buffer alive so the caller can read the borrowed \
          response via `.response()?` before `.complete().await?`ing \
-         the transaction.\n\n\
+         the exchange.\n\n\
          The indirection through `{view}` keeps each cluster's API \
          surface narrow: at the call site `exchange.{snake}().` shows \
          only this cluster's methods in IDE completion.",
@@ -1290,10 +1401,11 @@ fn client_trait(
         view = format!("{cluster_camel}ClientView"),
     ));
     let view_doc = Literal::string(&format!(
-        "Per-transaction view onto the `{cluster_id}` cluster's client operations. \
+        "Per-exchange view onto the `{cluster_id}` cluster's client operations. \
          Returned by [`{cluster_camel}Client::{cluster_snake}`]. Each method \
          consumes the view (and therefore the underlying \
-         [`{krate}::im::ImClient`]).",
+         [`{krate}::transport::exchange::Exchange`]) — one exchange is one \
+         IM transaction.",
         cluster_id = cluster.id,
     ));
 
@@ -1301,28 +1413,28 @@ fn client_trait(
         #(#response_handles)*
 
         #[doc = #view_doc]
-        pub struct #view_name<T> {
-            tx: T,
+        pub struct #view_name<'a> {
+            exchange: #krate::transport::exchange::Exchange<'a>,
         }
 
-        impl<T: #krate::im::ImClient> #view_name<T> {
+        impl<'a> #view_name<'a> {
             #(#cmd_methods)*
             #(#attr_read_methods)*
             #(#attr_write_methods)*
         }
 
         #[doc = #trait_doc]
-        pub trait #trait_name: #krate::im::ImClient {
+        pub trait #trait_name<'a>: #krate::im::client::ImClient<'a> {
             /// Enter this cluster's client view. Consumes the
-            /// transaction — call methods on the returned view to drive
+            /// exchange — call methods on the returned view to drive
             /// a single IM transaction (one command invoke or one
             /// attribute read/write).
-            fn #entry_method(self) -> #view_name<Self> {
-                #view_name { tx: self }
+            fn #entry_method(self) -> #view_name<'a> {
+                #view_name { exchange: self.into() }
             }
         }
 
-        impl<T: #krate::im::ImClient> #trait_name for T {}
+        impl<'a> #trait_name<'a> for #krate::transport::exchange::Exchange<'a> {}
     )
 }
 

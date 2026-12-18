@@ -21,11 +21,12 @@ use rs_matter::im::EventFilter;
 use rs_matter::im::EventPath;
 use rs_matter::im::EventPriority;
 use rs_matter::im::GenericPath;
-use rs_matter::im::ImStatusCode;
+use rs_matter::im::IMStatusCode;
 use rs_matter::im::StatusResp;
 use rs_matter::im::SubscribeResp;
 use rs_matter::persist::{DummyKvBlobStore, SharedKvBlobStore};
 use rs_matter::tlv::{TLVTag, TLVWrite};
+use rs_matter::utils::cell::RefCell;
 use rs_matter::utils::storage::WriteBuf;
 use rs_matter::utils::sync::blocking::Mutex;
 
@@ -241,7 +242,7 @@ fn test_subscribe_events() {
                 delay_ms: Some(1),
                 ..TLVTest::subscribe_final(
                     StatusResp {
-                        status: ImStatusCode::Success,
+                        status: IMStatusCode::Success,
                         ..Default::default()
                     },
                     SubscribeResp::new(1, 40),
@@ -297,7 +298,7 @@ fn test_subscribe_events() {
                 },
                 ReplyProcessor::normalize_event_timestamp,
                 StatusResp {
-                    status: ImStatusCode::Success,
+                    status: IMStatusCode::Success,
                     ..Default::default()
                 },
             ),
@@ -343,7 +344,7 @@ fn test_long_read_events() {
             ) as &dyn E2eTest,
             &TLVTest::continue_report(
                 StatusResp {
-                    status: ImStatusCode::Success,
+                    status: IMStatusCode::Success,
                     ..Default::default()
                 },
                 TestReportDataMsg {
@@ -367,21 +368,10 @@ where
     C: rs_matter::crypto::Crypto,
 {
     // A no-op KV access (empty buffer + dummy store) — these tests don't persist.
-    let kv_buf = Mutex::new([0u8; 0]);
+    let kv_buf = Mutex::new(RefCell::new([0u8; 0]));
     let kv = SharedKvBlobStore::new(DummyKvBlobStore, &kv_buf);
 
     for ev in events {
-        // Encode the data first: the closure given to `push` can only fail with a
-        // `TlvError`, and `test_to_tlv` returns the legacy `Error`
-        let mut buf = [0u8; 2048];
-        let mut end = 0;
-        if let Some(data) = ev.data {
-            let mut wb = WriteBuf::new(&mut buf);
-            data.test_to_tlv(&TLVTag::Context(EventDataTag::Data as _), &mut wb)
-                .unwrap();
-            end = wb.get_tail();
-        }
-
         im.state
             .events()
             .push(
@@ -390,7 +380,17 @@ where
                 ev.path.event.unwrap(),
                 ev.priority,
                 &kv,
-                |mut tw| tw.write_raw_data(buf[..end].iter().copied()),
+                |mut tw| -> Result<(), Error> {
+                    if let Some(data) = ev.data {
+                        let mut buf = [0u8; 2048];
+                        let mut wb = WriteBuf::new(&mut buf);
+                        data.test_to_tlv(&TLVTag::Context(EventDataTag::Data as _), &mut wb)?;
+                        let end = wb.get_tail();
+
+                        tw.write_raw_data(buf[..end].iter().copied())?;
+                    }
+                    Ok(())
+                },
             )
             .unwrap();
     }

@@ -32,6 +32,9 @@ mod common;
 use core::num::NonZeroU8;
 use core::pin::pin;
 
+use embassy_futures::select::{select, Either};
+use embassy_time::{Duration, Timer};
+
 use log::info;
 
 use rs_matter::cert::gen::VALID_FOREVER;
@@ -52,9 +55,8 @@ use rs_matter::sc::{OpCode, SecureChannel, PROTO_ID_SECURE_CHANNEL};
 use rs_matter::transport::network::{Address, NoNetwork};
 use rs_matter::transport::packet::PacketHdr;
 use rs_matter::transport::session::derive_group_session_id;
-use rs_matter::utils::futures::{select, Coalesce, Either};
+use rs_matter::utils::select::Coalesce;
 use rs_matter::utils::storage::{ParseBuf, Vec, WriteBuf};
-use rs_matter::utils::timers::{Duration, Timer};
 use rs_matter::Matter;
 
 use crate::common::{create_localhost_socket_pair, init_env_logger, run_device_controller};
@@ -100,7 +102,7 @@ fn test_mcsp_responder() {
         let (device_socket, controller_socket) = create_localhost_socket_pair();
         let device_addr = Address::Udp(device_socket.get_ref().local_addr().unwrap());
 
-        let sc = SecureChannel::new(&device_matter, &crypto, &());
+        let sc = SecureChannel::new(&crypto, &());
         let responder = Responder::new("device", sc, &device_matter, 0);
 
         let device_fut = async {

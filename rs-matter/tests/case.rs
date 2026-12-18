@@ -19,6 +19,9 @@
 
 use core::pin::pin;
 
+use embassy_futures::select::{select, Either};
+use embassy_time::{Duration, Timer};
+
 use log::info;
 use std::sync::Mutex;
 
@@ -28,8 +31,8 @@ use rs_matter::crypto::{
     test_only_crypto, CanonAeadKey, CanonAeadKeyRef, CanonPkcSecretKey, Crypto, Rng, SecretKey,
     SigningSecretKey, AEAD_CANON_KEY_LEN,
 };
-use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM};
-use rs_matter::error::{Error, ErrorCode};
+use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
+use rs_matter::error::Error;
 use rs_matter::onboard::cac::RcacGenerator;
 use rs_matter::onboard::noc::NocGenerator;
 use rs_matter::respond::Responder;
@@ -38,17 +41,12 @@ use rs_matter::sc::{OpCode, SecureChannel, PROTO_ID_SECURE_CHANNEL};
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::{Address, NetworkSend, NoNetwork};
 use rs_matter::transport::packet::PacketHdr;
-use rs_matter::transport::session::{PeerMrpParams, MAX_SESSIONS};
 
-use rs_matter::utils::futures::{select, Coalesce, Either};
+use rs_matter::utils::select::Coalesce;
 use rs_matter::utils::storage::ParseBuf;
-use rs_matter::utils::timers::{Duration, Timer};
 use rs_matter::Matter;
 
-use crate::common::{
-    create_localhost_socket_pair, init_env_logger, run_device_controller,
-    secure_sessions_peer_mrp_params, TEST_CTL_DET_MRP, TEST_DEV_DET_MRP,
-};
+use crate::common::{create_localhost_socket_pair, init_env_logger, run_device_controller};
 
 #[allow(dead_code)]
 mod common;
@@ -56,9 +54,6 @@ mod common;
 const TEST_FABRIC_ID: u64 = 1;
 const CONTROLLER_NODE_ID: u64 = 100;
 const DEVICE_NODE_ID: u64 = 200;
-/// The SAT hinted on the handshake exchange; the device never advertises one.
-const HINT_SAT: u16 = 4321;
-const RESPONDER_HANDLERS: usize = 4;
 
 struct DropFirstSigma2<'a> {
     socket: &'a async_io::Async<std::net::UdpSocket>,
@@ -124,14 +119,9 @@ fn is_sigma2(data: &[u8]) -> bool {
 /// device side — there is no commissioner here, just two peers that
 /// must agree on the same fabric. Real commissioning is exercised by
 /// `tests/commissioning.rs`.
-///
-/// Also checks the MRP parameters the controller ends up with for the
-/// device: the SAI / SII the device advertises in Sigma2 win over the
-/// out-of-band hint seeded on the handshake exchange, while the SAT it does
-/// not advertise is inherited from that hint.
 #[test]
 fn test_case_handshake() {
-    run_case_handshake_test(false, 0, 1);
+    run_case_handshake_test(false);
 }
 
 /// Test that retransmitting Sigma2 produces the same packet and still completes CASE.
@@ -140,26 +130,10 @@ fn test_case_handshake() {
 /// Dropping the responder's first Sigma2 forces that path.
 #[test]
 fn test_case_handshake_with_sigma2_retransmission() {
-    run_case_handshake_test(true, 0, 1);
+    run_case_handshake_test(true);
 }
 
-/// Test that one-shot CASE sessions do not cause BUSY when they fill the session table of the device.
-#[test]
-fn test_case_one_shot_sessions_on_full_session_table() {
-    run_case_handshake_test(false, 0, MAX_SESSIONS);
-}
-
-/// Test that a Sigma1 for a node the device is not gets `NoSharedTrustRoots`, and that the
-/// device does not keep the exchange afterwards.
-///
-/// There are more rejected handshakes than the device has responder handlers, so the
-/// handshake after them only completes if no handler is left waiting for a Sigma3.
-#[test]
-fn test_case_no_shared_trust_roots() {
-    run_case_handshake_test(false, RESPONDER_HANDLERS + 1, 1);
-}
-
-fn run_case_handshake_test(drop_first_sigma2: bool, rejected: usize, handshakes: usize) {
+fn run_case_handshake_test(drop_first_sigma2: bool) {
     init_env_logger();
 
     futures_lite::future::block_on(async {
@@ -207,8 +181,8 @@ fn run_case_handshake_test(drop_first_sigma2: bool, rejected: usize, handshakes:
 
         // ---- 2. Set up two Matter instances ----
 
-        let device_matter = Matter::new(&TEST_DEV_DET_MRP, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
-        let controller_matter = Matter::new(&TEST_CTL_DET_MRP, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
+        let device_matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
+        let controller_matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
 
         // ---- 3. Install the same fabric in both fabric tables ----
         //
@@ -272,7 +246,7 @@ fn run_case_handshake_test(drop_first_sigma2: bool, rejected: usize, handshakes:
         // ---- 5. Device side: transport + SecureChannel responder ----
         // No need to open commissioning window for CASE
 
-        let sc = SecureChannel::new(&device_matter, &crypto, &());
+        let sc = SecureChannel::new(&crypto, &());
         let responder = Responder::new("device", sc, &device_matter, 0);
         let first_two_packets = Mutex::new(Vec::new());
 
@@ -288,7 +262,7 @@ fn run_case_handshake_test(drop_first_sigma2: bool, rejected: usize, handshakes:
                     &device_socket,
                     NoNetwork,
                 ),
-                responder.run::<RESPONDER_HANDLERS>(),
+                responder.run::<4>(),
             )
             .coalesce()
             .await
@@ -303,37 +277,13 @@ fn run_case_handshake_test(drop_first_sigma2: bool, rejected: usize, handshakes:
                 &controller_socket,
                 NoNetwork,
             ));
-            let mut test = pin!(async {
-                for _ in 0..rejected {
-                    // The device is on the fabric, but under another node ID.
-                    let err = run_case_handshake(
-                        &controller_matter,
-                        &crypto,
-                        peer_addr,
-                        controller_fab_idx,
-                        DEVICE_NODE_ID + 1,
-                    )
-                    .await
-                    .unwrap_err();
-
-                    assert_eq!(err.code(), ErrorCode::NoSharedTrustRoots);
-                }
-
-                for handshake in 1..=handshakes {
-                    info!("CASE handshake {handshake} of {handshakes}");
-
-                    run_case_handshake(
-                        &controller_matter,
-                        &crypto,
-                        peer_addr,
-                        controller_fab_idx,
-                        DEVICE_NODE_ID,
-                    )
-                    .await?;
-                }
-
-                Ok(())
-            });
+            let mut test = pin!(run_case_handshake(
+                &controller_matter,
+                &crypto,
+                peer_addr,
+                controller_fab_idx,
+                DEVICE_NODE_ID,
+            ));
 
             match select(&mut transport, &mut test).await {
                 Either::First(transport_result) => {
@@ -371,20 +321,6 @@ fn run_case_handshake_test(drop_first_sigma2: bool, rejected: usize, handshakes:
         }
 
         result.unwrap();
-
-        let params = secure_sessions_peer_mrp_params(&controller_matter);
-        assert!(!params.is_empty());
-        for params in params {
-            assert_eq!(params, (700, 9000, HINT_SAT));
-        }
-
-        // ... and the device paces the controller by what it advertised in
-        // Sigma1.
-        let params = secure_sessions_peer_mrp_params(&device_matter);
-        assert!(!params.is_empty());
-        for (sai, sii, _) in params {
-            assert_eq!((sai, sii), (650, 8000));
-        }
     });
 }
 
@@ -397,26 +333,16 @@ async fn run_case_handshake<C: Crypto>(
 ) -> Result<(), Error> {
     info!("Creating plaintext session and initiating CASE handshake...");
 
-    let exchange = Exchange::initiate_plaintext(matter.transport(), crypto, peer_addr).await?;
+    let exchange = Exchange::initiate_plaintext(matter, crypto, peer_addr).await?;
     info!("Exchange initiated: {}", exchange.id());
-
-    // An out-of-band hint, as a controller would take it from the device's
-    // mDNS TXT record; Sigma2 overrides the SAI / SII.
-    let peer_mrp = PeerMrpParams {
-        sii: Some(1234),
-        sai: Some(321),
-        sat: Some(HINT_SAT),
-    };
 
     info!("Starting CASE handshake...");
 
     let mut case_fut = pin!(CaseInitiator::perform(
-        matter,
         exchange,
         crypto,
         fab_idx,
         peer_node_id,
-        Some(&peer_mrp),
     ));
     let mut timeout = pin!(Timer::after(Duration::from_secs(30)));
 

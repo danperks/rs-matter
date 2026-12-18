@@ -24,7 +24,7 @@ use rs_matter::utils::storage::WriteBuf;
 
 use crate::common::e2e::tlv::TestToTLV;
 
-/// A macro for creating an `EventStatus` instance for the provided generic path and `ImStatusCode``
+/// A macro for creating an `EventStatus` instance for the provided generic path and `IMStatusCode``
 #[macro_export]
 macro_rules! event_status {
     ($path:expr, $status:expr) => {
@@ -170,6 +170,6 @@ impl TestToTLV for TestEventResp<'_> {
             }
         }?;
 
-        Ok(tw.end_container()?)
+        tw.end_container()
     }
 }

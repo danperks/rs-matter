@@ -18,17 +18,25 @@
 //! An example Matter device that implements the On/Off and LevelControl cluster over Ethernet.
 #![allow(clippy::uninlined_format_args)]
 
+use core::cell::Cell;
 use core::pin::pin;
 
+use std::fs;
+use std::io::{Read, Write};
+use std::net::UdpSocket;
+use std::path::PathBuf;
+
+use embassy_futures::select::select3;
+
 use async_signal::{Signal, Signals};
-use log::info;
+use log::{error, info, trace};
 
 use futures_lite::StreamExt;
 
 use rand::Rng;
 use rs_matter::crypto::{default_crypto, Crypto};
 use rs_matter::dm::clusters::app::level_control::{self, LevelControlHooks};
-use rs_matter::dm::clusters::app::on_off::{self, OnOffHooks};
+use rs_matter::dm::clusters::app::on_off::{self, OnOffHooks, StartUpOnOffEnum};
 use rs_matter::dm::clusters::decl::level_control::{
     AttributeId, CommandId, OptionsBitmap, FULL_CLUSTER as LEVEL_CONTROL_FULL_CLUSTER,
 };
@@ -37,78 +45,115 @@ use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::groups::{self, ClusterHandler as _};
 use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::dm::devices::DEV_TYPE_DIMMABLE_LIGHT;
-use rs_matter::dm::endpoints::ROOT_ENDPOINT_ID;
-use rs_matter::dm::networks::SysNetifs;
-use rs_matter::dm::{Async, Cluster, DataModel, Dataver, EmptyHandler, Endpoint, Node};
-use rs_matter::error::Error;
-use rs_matter::utils::futures::{select, Coalesce};
-use rs_matter::{clusters, devices, root_endpoint, with, Matter};
-
+use rs_matter::dm::endpoints;
 use rs_matter::dm::networks::eth::EthNetwork;
-use rs_matter::stack::eth::PreexistingEthernet;
-use rs_matter::stack::net::std::StdNetStack;
-use rs_matter::stack::MatterStack;
-use rs_matter::utils::init::InitMaybeUninit;
-
-use static_cell::StaticCell;
+use rs_matter::dm::networks::SysNetifs;
+use rs_matter::dm::{Async, Cluster, DataModel, Dataver, Endpoint, Node};
+use rs_matter::error::{Error, ErrorCode};
+use rs_matter::im::{EthInteractionModelState, InteractionModel};
+use rs_matter::pairing::qr::QrTextType;
+use rs_matter::pairing::DiscoveryCapabilities;
+use rs_matter::respond::DefaultResponder;
+use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
+use rs_matter::tlv::Nullable;
+use rs_matter::transport::exchange::MatterBuffers;
+use rs_matter::transport::MATTER_SOCKET_BIND_ADDR;
+use rs_matter::utils::select::Coalesce;
+use rs_matter::{clusters, devices, root_endpoint, with, Matter, MATTER_PORT};
 
 #[path = "../common/mdns.rs"]
 mod mdns;
-
-/// The bump allocator size of the stack, in bytes.
-///
-/// If it is not enough, the stack panics while it starts. The futures of an
-/// unoptimized build are much bigger than those of an optimized one.
-const BUMP_SIZE: usize = 32 * 1024;
-
-/// The stack is allocated statically to avoid program stack blowups.
-static MATTER_STACK: StaticCell<MatterStack<BUMP_SIZE, EthNetwork>> = StaticCell::new();
 
 fn main() -> Result<(), Error> {
     env_logger::init_from_env(
         env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
     );
 
-    let stack = MATTER_STACK.uninit().init_with(MatterStack::init(
-        &TEST_DEV_DET,
-        TEST_DEV_COMM,
-        &TEST_DEV_ATT,
-    ));
+    let matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, MATTER_PORT);
 
     // Persistence
-    let mut store = rs_matter::persist::DirKvBlobStore::new_default();
+    let store = rs_matter::persist::DirKvBlobStore::new_default();
+
+    // Create the transport buffers
+    let buffers: MatterBuffers = MatterBuffers::new();
+
+    // Create the data model state (subscriptions, events, network store).
+    let state: EthInteractionModelState = EthInteractionModelState::new(EthNetwork::new_default());
+
+    // Bind the KV access object (the KV scratch buffer lives in `Matter`).
+    let kv = matter.kv(store);
+
+    // Re-hydrate the `Matter` instance (fabrics, basic info, RTC).
+    matter.startup(&kv)?;
 
     // Create the crypto instance
     let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
 
     let mut rand = crypto.rand()?;
 
-    // Re-hydrate the persisted state. If the device is not commissioned yet, this also
-    // prints the QR text and code to the console and enables basic commissioning.
-    futures_lite::future::block_on(stack.startup(&crypto, &mut store))?;
-
-    // Bind the KV access object (the KV scratch buffer lives in `Matter`).
-    let kv = stack.kv(store);
-
     // OnOff cluster setup
-    let on_off_handler = on_off::OnOffHandler::new(
-        Dataver::new_rand(&mut rand),
-        1,
-        rs_matter::persist::VENDOR_KEYS_START + 0x10,
-        OnOffDeviceLogic::new(),
-    );
+    let on_off_handler =
+        on_off::OnOffHandler::new(Dataver::new_rand(&mut rand), 1, OnOffDeviceLogic::new());
 
     // LevelControl cluster setup
     let level_control_handler = level_control::LevelControlHandler::new(
         Dataver::new_rand(&mut rand),
         1,
-        rs_matter::persist::VENDOR_KEYS_START + 0x11,
         LevelControlDeviceLogic::new(),
+        level_control::AttributeDefaults {
+            on_level: Nullable::some(42),
+            options: OptionsBitmap::from_bits(OptionsBitmap::EXECUTE_IF_OFF.bits()).unwrap(),
+            ..Default::default()
+        },
     );
 
     // Cluster wiring, validation and initialisation
     on_off_handler.init(Some(&level_control_handler));
     level_control_handler.init(Some(&on_off_handler));
+
+    // Create the Data Model instance
+    let im = InteractionModel::new(
+        &matter,
+        &crypto,
+        &buffers,
+        data_model(rand, &on_off_handler, &level_control_handler),
+        &kv,
+        &state,
+    );
+
+    // Bring the Data Model to its operational state: re-hydrate its persisted
+    // state and deliver the `Startup` lifecycle op to all cluster handlers.
+    futures_lite::future::block_on(im.startup())?;
+
+    // Create a default responder capable of handling up to 3 subscriptions
+    // All other subscription requests will be turned down with "resource exhausted"
+    let responder = DefaultResponder::new(&im);
+
+    // Run the responder with up to 4 handlers (i.e. 4 exchanges can be handled simultaneously)
+    // Clients trying to open more exchanges than the ones currently running will get "I'm busy, please try again later"
+    let mut respond = pin!(responder.run::<4, 4>());
+
+    // Run the background job of the data model
+    let mut im_job = pin!(im.run());
+
+    let socket = async_io::Async::<UdpSocket>::bind(MATTER_SOCKET_BIND_ADDR)?;
+
+    // Run the Matter and mDNS transports
+    let mut mdns = pin!(mdns::run_mdns(&matter, &crypto));
+    let mut transport = pin!(matter.run(&crypto, &socket, &socket, &socket));
+
+    // We need to always print the QR text, because the test runner expects it to be printed
+    // even if the device is already commissioned
+    matter.print_standard_qr_text(DiscoveryCapabilities::IP)?;
+
+    if !matter.has_fabrics() {
+        // If the device is not commissioned yet, print the QR code to the console
+        // and enable basic commissioning
+
+        matter.print_standard_qr_code(QrTextType::Unicode, DiscoveryCapabilities::IP)?;
+
+        matter.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS, &crypto, &())?;
+    }
 
     // Listen to SIGTERM (or Ctrl-C on Windows, where SIGTERM is not
     // supported by `async-signal`) because at the end of the test we'll
@@ -122,33 +167,15 @@ fn main() -> Result<(), Error> {
         Ok(())
     });
 
-    // Run the stack until it fails, or until we are asked to terminate
-    let mut matter = pin!(stack.run_eth(
-        PreexistingEthernet::new(
-            // The UDP sockets of the node
-            StdNetStack::new(),
-            // The network interfaces of the host
-            SysNetifs,
-            // No Ethernet diagnostics to report
-            &(),
-            mdns::create_mdns(),
-        ),
-        &crypto,
-        data_model(
-            stack.matter(),
-            rand,
-            &on_off_handler,
-            &level_control_handler
-        ),
-        kv,
-        // No user task to run
-        (),
-    ));
-
-    let all = select(&mut matter, &mut term).coalesce();
+    // Combine all async tasks in a single one
+    let all = select3(
+        &mut transport,
+        &mut mdns,
+        select3(&mut respond, &mut im_job, &mut term).coalesce(),
+    );
 
     // Run with a simple `block_on`. Any local executor would do.
-    futures_lite::future::block_on(all)
+    futures_lite::future::block_on(all.coalesce())
 }
 
 /// The Node meta-data describing our Matter device.
@@ -171,46 +198,39 @@ const NODE: Node<'static> = Node {
 /// The Data Model handler + meta-data for our Matter device.
 /// The handler is the root endpoint 0 handler plus the on-off handler and its descriptor.
 fn data_model<'a, LH: LevelControlHooks, OH: OnOffHooks>(
-    matter: &'a Matter<'a>,
     mut rand: impl Rng + Copy,
     on_off: &'a on_off::OnOffHandler<'a, OH, LH>,
     level_control: &'a level_control::LevelControlHandler<'a, LH, OH>,
 ) -> impl DataModel + 'a {
     (
         NODE,
-        EmptyHandler
-            .chain(
-                |e, _| e == ROOT_ENDPOINT_ID,
-                Async(MatterStack::<0, EthNetwork>::root_handler(
-                    matter,
-                    &(),
-                    rand,
-                )),
-            )
+        endpoints::EthSysHandlerBuilder::new()
+            .netif_diag(&SysNetifs)
+            .build(rand)
             .chain(
                 |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
                 Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == 1 && c == groups::GroupsHandler::CLUSTER.id,
-                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter).adapt()),
+                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == 1 && c == OnOffDeviceLogic::CLUSTER.id,
-                Async(on_off::HandlerAdaptor(on_off)),
+                on_off::HandlerAsyncAdaptor(on_off),
             )
             .chain(
                 |e, c| e == 1 && c == LevelControlDeviceLogic::CLUSTER.id,
-                Async(level_control::HandlerAdaptor(level_control)),
+                level_control::HandlerAsyncAdaptor(level_control),
             ),
     )
 }
 
 // Implementing the LevelControl business logic
-//
-// The cluster handler owns and persists every attribute, including `CurrentLevel`;
-// the device logic only drives the hardware.
-pub struct LevelControlDeviceLogic;
+pub struct LevelControlDeviceLogic {
+    current_level: Cell<Option<u8>>,
+    start_up_current_level: Cell<Option<u8>>,
+}
 
 impl Default for LevelControlDeviceLogic {
     fn default() -> Self {
@@ -220,7 +240,10 @@ impl Default for LevelControlDeviceLogic {
 
 impl LevelControlDeviceLogic {
     pub const fn new() -> Self {
-        Self
+        Self {
+            current_level: Cell::new(Some(1)),
+            start_up_current_level: Cell::new(None),
+        }
     }
 }
 
@@ -228,9 +251,6 @@ impl LevelControlHooks for LevelControlDeviceLogic {
     const MIN_LEVEL: u8 = 1;
     const MAX_LEVEL: u8 = 254;
     const FASTEST_RATE: u8 = 50;
-    const ON_LEVEL: Option<u8> = Some(42);
-    const OPTIONS: OptionsBitmap = OptionsBitmap::EXECUTE_IF_OFF;
-    const CURRENT_LEVEL: Option<u8> = Some(1);
     const CLUSTER: Cluster<'static> = LEVEL_CONTROL_FULL_CLUSTER
         .with_features(
             level_control::Feature::LIGHTING.bits() | level_control::Feature::ON_OFF.bits(),
@@ -262,22 +282,130 @@ impl LevelControlHooks for LevelControlDeviceLogic {
 
     fn set_device_level(&self, level: u8) -> Result<Option<u8>, ()> {
         // This is where business logic is implemented to physically change the level of the device.
-        info!("LevelControlDeviceLogic: setting level to {}", level);
         Ok(Some(level))
+    }
+
+    fn current_level(&self) -> Option<u8> {
+        self.current_level.get()
+    }
+
+    fn set_current_level(&self, level: Option<u8>) {
+        info!(
+            "LevelControlDeviceLogic::set_current_level: setting level to {:?}",
+            level
+        );
+        self.current_level.set(level);
+    }
+
+    fn start_up_current_level(&self) -> Result<Option<u8>, Error> {
+        Ok(self.start_up_current_level.get())
+    }
+
+    fn set_start_up_current_level(&self, value: Option<u8>) -> Result<(), Error> {
+        self.start_up_current_level.set(value);
+        Ok(())
     }
 }
 
 // Implementing the OnOff business logic
 
-//
-// The cluster handler owns and persists the `OnOff` attribute; the device logic
-// only drives the hardware.
+// A simple serializer and deserializer for persisting the OnOff state in a single byte.
+// Stores the on_off state in the first bit.
+// Stores the start_up_on_off state in the remaining bits.
 #[derive(Default)]
-pub struct OnOffDeviceLogic;
+struct OnOffPersistentState {
+    on_off: bool,
+    start_up_on_off: Option<StartUpOnOffEnum>,
+}
+
+impl OnOffPersistentState {
+    fn to_bytes_from_values(on_off: bool, start_up_on_off: Option<StartUpOnOffEnum>) -> u8 {
+        trace!(
+            "to_bytes_from_values: got on_off: {} | start_up_on_off: {:?}",
+            on_off,
+            start_up_on_off
+        );
+        let on_off = on_off as u8;
+        let start_up_on_off: u8 = match start_up_on_off {
+            Some(StartUpOnOffEnum::Off) => 0,
+            Some(StartUpOnOffEnum::On) => 1,
+            Some(StartUpOnOffEnum::Toggle) => 2,
+            None => 3,
+        };
+        trace!(
+            "to_bytes_from_values: vals before writing on_off: {} | start_up_on_off: {}",
+            on_off,
+            start_up_on_off
+        );
+        trace!("final val: {}", on_off + (start_up_on_off << 1));
+        on_off + (start_up_on_off << 1)
+    }
+
+    fn from_bytes(data: u8) -> Result<Self, Error> {
+        Ok(Self {
+            on_off: data & 1 != 0,
+            start_up_on_off: match data >> 1 {
+                0 => Some(StartUpOnOffEnum::Off),
+                1 => Some(StartUpOnOffEnum::On),
+                2 => Some(StartUpOnOffEnum::Toggle),
+                3 => None,
+                _ => return Err(ErrorCode::Failure.into()),
+            },
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct OnOffDeviceLogic {
+    on_off: Cell<bool>,
+    start_up_on_off: Cell<Option<StartUpOnOffEnum>>,
+    storage_path: PathBuf,
+}
+
+const STORAGE_FILE_NAME: &str = "rs-matter-on-off-state";
 
 impl OnOffDeviceLogic {
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        let storage_path = std::env::temp_dir().join(STORAGE_FILE_NAME);
+        info!(
+            "OnOffDeviceLogic using storage path: {}",
+            storage_path.as_path().to_str().unwrap_or("none")
+        );
+
+        let persisted_state = match fs::File::open(storage_path.as_path()) {
+            Ok(mut file) => {
+                let mut buf: [u8; 1] = [0];
+                file.read_exact(&mut buf).unwrap();
+
+                trace!("OnOffDeviceLogic::new: read from storage: {:0x}", buf[0]);
+
+                OnOffPersistentState::from_bytes(buf[0]).unwrap()
+            }
+            Err(_) => OnOffPersistentState::default(),
+        };
+
+        Self {
+            on_off: Cell::new(persisted_state.on_off),
+            start_up_on_off: Cell::new(persisted_state.start_up_on_off),
+            storage_path,
+        }
+    }
+
+    fn save_state(&self) -> Result<(), Error> {
+        let mut file = fs::File::create(self.storage_path.as_path())?;
+
+        let value = OnOffPersistentState::to_bytes_from_values(
+            self.on_off.get(),
+            self.start_up_on_off.get(),
+        );
+
+        let buf = &[value];
+
+        trace!("save_storage: wrote {:0x}", value);
+
+        file.write_all(buf)?;
+
+        Ok(())
     }
 }
 
@@ -302,9 +430,28 @@ impl OnOffHooks for OnOffDeviceLogic {
                 | on_off_cluster::CommandId::OnWithTimedOff
         ));
 
+    fn on_off(&self) -> bool {
+        self.on_off.get()
+    }
+
     fn set_on_off(&self, on: bool) {
-        // This is where business logic is implemented to physically switch the device.
+        self.on_off.set(on);
         info!("OnOff state set to: {}", on);
+        if let Err(err) = self.save_state() {
+            error!("Error saving state: {}", err);
+        }
+    }
+
+    fn start_up_on_off(&self) -> Nullable<on_off::StartUpOnOffEnum> {
+        match self.start_up_on_off.get() {
+            Some(value) => Nullable::some(value),
+            None => Nullable::none(),
+        }
+    }
+
+    fn set_start_up_on_off(&self, value: Nullable<on_off::StartUpOnOffEnum>) -> Result<(), Error> {
+        self.start_up_on_off.set(value.into_option());
+        self.save_state()
     }
 
     async fn handle_off_with_effect(&self, _effect: on_off::EffectVariantEnum) {

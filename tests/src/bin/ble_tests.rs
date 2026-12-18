@@ -31,9 +31,8 @@
 //!   [`OtbrCtl`] against an `otbr-agent` living on the same D-Bus bus as the
 //!   (mock) BlueZ. The commissioner's `ConnectNetwork` arrives over BTP and is
 //!   *deferred* per the non-concurrent contract ([`DeferredNetCtl`]); once BTP
-//!   is torn down the driver replays it with the dataset the controller
-//!   remembered, genuinely attaching to the provisioned PAN before coming up
-//!   operationally.
+//!   is torn down the driver replays it via [`InteractionModel::connect_once`],
+//!   genuinely attaching to the provisioned PAN before coming up operationally.
 //!
 //! The Bluetooth adapter is real as far as `rs-matter` is concerned, but it can
 //! equally be one published by `bluezoo`, which is what makes this runnable on a
@@ -53,9 +52,9 @@
 use core::pin::pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use std::sync::Mutex;
-
 use std::net::UdpSocket;
+
+use embassy_futures::select::{select, select3, select4};
 
 use futures_lite::StreamExt;
 
@@ -74,28 +73,26 @@ use rs_matter::dm::clusters::net_comm::{
 };
 use rs_matter::dm::clusters::thread_diag::ThreadDiag;
 use rs_matter::dm::clusters::wifi_diag::{WifiDiag, WirelessDiag};
-use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_DET};
+use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::dm::devices::DEV_TYPE_ON_OFF_LIGHT;
 use rs_matter::dm::endpoints;
-use rs_matter::dm::networks::thread::otbr::OtbrCtl;
 use rs_matter::dm::networks::wireless::{
-    connect_with_retries, NetCtlState, NetCtlWithStatusImpl, ThreadNetworks, WifiNetworks,
-    CONNECT_NETWORK_DELAYS_MS,
+    NetCtlState, NetCtlWithStatusImpl, ThreadNetworks, WifiNetworks,
 };
 use rs_matter::dm::networks::{NetChangeNotif, SysNetifs};
 use rs_matter::dm::{Async, DataModel, Dataver, Endpoint, Node};
 use rs_matter::error::{Error, ErrorCode};
-use rs_matter::im::{InteractionModel, InteractionModelState};
+use rs_matter::im::{InteractionModel, WirelessInteractionModelState};
 use rs_matter::pairing::qr::QrTextType;
 use rs_matter::pairing::DiscoveryCapabilities;
 use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
+use rs_matter::transport::exchange::MatterBuffers;
 use rs_matter::transport::network::btp::{bluez, AdvData, Btp};
+use rs_matter::transport::network::thread::otbr::OtbrCtl;
 use rs_matter::transport::network::NoNetwork;
-use rs_matter::transport::MatterBuffers;
-use rs_matter::utils::futures::{select, select3, select4, Coalesce};
 use rs_matter::utils::init::InitMaybeUninit;
-use rs_matter::utils::sync::MaybeSend;
+use rs_matter::utils::select::Coalesce;
 use rs_matter::utils::zbus::Connection;
 use rs_matter::{clusters, devices, root_endpoint, Matter};
 
@@ -121,10 +118,10 @@ const MAX_NETWORKS: usize = 3;
 
 static MATTER: StaticCell<Matter> = StaticCell::new();
 static BUFFERS: StaticCell<MatterBuffers> = StaticCell::new();
-static STATE: StaticCell<InteractionModelState> = StaticCell::new();
-static NETWORKS: StaticCell<WifiNetworks<MAX_NETWORKS>> = StaticCell::new();
-static THREAD_STATE: StaticCell<InteractionModelState> = StaticCell::new();
-static THREAD_NETWORKS: StaticCell<ThreadNetworks<MAX_NETWORKS>> = StaticCell::new();
+static STATE: StaticCell<WirelessInteractionModelState<WifiNetworks<MAX_NETWORKS>>> =
+    StaticCell::new();
+static THREAD_STATE: StaticCell<WirelessInteractionModelState<ThreadNetworks<MAX_NETWORKS>>> =
+    StaticCell::new();
 
 fn main() -> Result<(), Error> {
     let thread = std::thread::Builder::new()
@@ -160,7 +157,7 @@ fn run() -> Result<(), Error> {
 fn run_wifi(connection: Connection, adapter: Option<String>) -> Result<(), Error> {
     let matter = MATTER.uninit().init_with(Matter::init(
         &TEST_DEV_DET,
-        args::comm_overrides().into(),
+        args::comm_overrides(),
         &TEST_DEV_ATT,
         args::port_override(),
     ));
@@ -173,8 +170,9 @@ fn run_wifi(connection: Connection, adapter: Option<String>) -> Result<(), Error
     // Unlike `wireless_tests`, nothing is seeded here: the commissioner is
     // expected to provision the network itself over BTP, which is the whole
     // point of this driver.
-    let state = STATE.init(InteractionModelState::new());
-    let networks = NETWORKS.init(WifiNetworks::new());
+    let state = STATE.init(WirelessInteractionModelState::new(WifiNetworks::<
+        MAX_NETWORKS,
+    >::new()));
 
     let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
     let mut rand = crypto.rand()?;
@@ -182,19 +180,19 @@ fn run_wifi(connection: Connection, adapter: Option<String>) -> Result<(), Error
     let on_off = on_off::OnOffHandler::new_standalone(
         Dataver::new_rand(&mut rand),
         1,
-        rs_matter::persist::VENDOR_KEYS_START + 0x10,
         TestOnOffDeviceLogic::new(true),
     );
 
     let net_ctl_state = NetCtlState::new_with_mutex();
     let net_ctl = NetCtlWithStatusImpl::new(&net_ctl_state, MockNetCtl::new(NetworkType::Wifi));
 
-    let im = InteractionModel::new(
+    let im = InteractionModel::new_with_net_ctl(
         matter,
         &crypto,
         buffers,
-        data_model(matter, rand, &on_off, networks, &net_ctl, &net_ctl),
+        data_model(rand, &on_off, &net_ctl, &net_ctl),
         &kv,
+        &net_ctl,
         state,
     );
 
@@ -214,8 +212,10 @@ fn run_wifi(connection: Connection, adapter: Option<String>) -> Result<(), Error
         // Phase 1: serve BTP over BlueZ until the commissioner has provisioned
         // a network, then drop the transport.
         let btp = Btp::new();
+        // BlueZ under-reports the GATT MTU, so accept a larger negotiated one.
+        btp.set_relaxed_mtu_nego(true);
 
-        let adv_data = AdvData::new(&TEST_DEV_DET, matter.dev_comm().discriminator());
+        let adv_data = AdvData::new(&TEST_DEV_DET, TEST_DEV_COMM.discriminator);
 
         // Both backends implement the same GATT peripheral against `org.bluez`;
         // which one is exercised is a runtime choice so that a single build can
@@ -307,12 +307,13 @@ fn run_thread(connection: Connection, adapter: Option<String>) -> Result<(), Err
     // Unlike `thread_tests`, there is no startup attach and no seeded network:
     // the commissioner provisions the (real) PAN itself over BTP, which is the
     // whole point of this flavour.
-    let state = THREAD_STATE.init(InteractionModelState::new());
-    let networks = THREAD_NETWORKS.init(ThreadNetworks::new());
+    let state = THREAD_STATE.init(WirelessInteractionModelState::new(ThreadNetworks::<
+        MAX_NETWORKS,
+    >::new()));
 
     let matter = MATTER.uninit().init_with(Matter::init(
         &TEST_DEV_DET,
-        args::comm_overrides().into(),
+        args::comm_overrides(),
         &TEST_DEV_ATT,
         args::port_override(),
     ));
@@ -328,7 +329,6 @@ fn run_thread(connection: Connection, adapter: Option<String>) -> Result<(), Err
     let on_off = on_off::OnOffHandler::new_standalone(
         Dataver::new_rand(&mut rand),
         1,
-        rs_matter::persist::VENDOR_KEYS_START + 0x11,
         TestOnOffDeviceLogic::new(true),
     );
 
@@ -336,12 +336,13 @@ fn run_thread(connection: Connection, adapter: Option<String>) -> Result<(), Err
     let deferred_ctl = DeferredNetCtl::new(&otbr_ctl);
     let net_ctl = NetCtlWithStatusImpl::new(&net_ctl_state, &deferred_ctl);
 
-    let im = InteractionModel::new(
+    let im = InteractionModel::new_with_net_ctl(
         matter,
         &crypto,
         buffers,
-        data_model_thread(matter, rand, &on_off, networks, &otbr_ctl, &net_ctl),
+        data_model_thread(rand, &on_off, &otbr_ctl, &net_ctl),
         &kv,
+        &net_ctl,
         state,
     );
 
@@ -362,8 +363,10 @@ fn run_thread(connection: Connection, adapter: Option<String>) -> Result<(), Err
         // a network, then drop the transport. The `ConnectNetwork` it sends is
         // answered without touching the radio (see `DeferredNetCtl`).
         let btp = Btp::new();
+        // BlueZ under-reports the GATT MTU, so accept a larger negotiated one.
+        btp.set_relaxed_mtu_nego(true);
 
-        let adv_data = AdvData::new(&TEST_DEV_DET, matter.dev_comm().discriminator());
+        let adv_data = AdvData::new(&TEST_DEV_DET, TEST_DEV_COMM.discriminator);
 
         let mut bluetooth = pin!(bluez::run_peripheral(
             &connection,
@@ -391,27 +394,18 @@ fn run_thread(connection: Connection, adapter: Option<String>) -> Result<(), Err
         matter.reset_transport()?;
 
         // Replay the deferred `ConnectNetwork`: with BTP gone, the controller
-        // goes live and the attach happens for real, off the dataset it
-        // remembered - and it must complete before the node comes up
+        // goes live and the attach happens for real, off the credentials the
+        // commissioner stored - and it must complete before the node comes up
         // operationally, because the commissioner's next step is establishing
-        // CASE over the operational network. Through `net_ctl`, so that the
-        // outcome is recorded as the last networking status.
-        let dataset = deferred_ctl
-            .set_live()
-            .ok_or_else(|| Error::from(ErrorCode::InvalidState))?;
+        // CASE over the operational network.
+        deferred_ctl.set_live();
 
-        futures_lite::future::block_on(connect_with_retries(
-            &net_ctl,
-            &WirelessCreds::Thread {
-                dataset_tlv: &dataset,
-            },
-            CONNECT_NETWORK_DELAYS_MS,
-            Some(u32::from(net_ctl.connect_max_time_seconds()) * 1000),
-        ))
-        .map_err(|e| match e {
-            NetCtlError::Other(e) => e,
-            _ => ErrorCode::NoNetworkInterface.into(),
+        let network_id = net_ctl.last_network_id(|id| {
+            id.map(|id| id.to_vec())
+                .ok_or_else(|| Error::from(ErrorCode::InvalidState))
         })?;
+
+        futures_lite::future::block_on(im.connect_once(&network_id))?;
     } else {
         // Operational restart: no BTP phase; the connection manager re-attaches
         // by itself, so all the controller needs is to be live.
@@ -448,15 +442,14 @@ fn run_thread(connection: Connection, adapter: Option<String>) -> Result<(), Err
 /// While provisioning over BTP is in progress, `connect` succeeds *without*
 /// touching the radio: the command's response has to reach the commissioner
 /// over the BLE link, which on a radio-constrained device could not survive
-/// the operational network coming up. The wrapper remembers the deferred
-/// dataset instead. The driver later flips the wrapper
-/// [`live`](Self::set_live) once BTP is torn down and replays the attach off
-/// that dataset; from that point every `connect` (including the connection
+/// the operational network coming up. The driver later flips the wrapper
+/// [`live`](Self::set_live) once BTP is torn down and replays the attach via
+/// [`InteractionModel::connect_once`], off the credentials the commissioner
+/// stored; from that point every `connect` (including the connection
 /// manager's reconnects) goes straight through.
 struct DeferredNetCtl<'a> {
     ctl: &'a OtbrCtl<'a>,
     live: AtomicBool,
-    deferred: Mutex<Option<std::vec::Vec<u8>>>,
 }
 
 impl<'a> DeferredNetCtl<'a> {
@@ -464,17 +457,12 @@ impl<'a> DeferredNetCtl<'a> {
         Self {
             ctl,
             live: AtomicBool::new(false),
-            deferred: Mutex::new(None),
         }
     }
 
     /// Stop deferring: forward `connect` to the wrapped controller from now on.
-    ///
-    /// Return the dataset of the deferred connect, if any.
-    fn set_live(&self) -> Option<std::vec::Vec<u8>> {
+    fn set_live(&self) {
         self.live.store(true, Ordering::Relaxed);
-
-        self.deferred.lock().unwrap().take()
     }
 }
 
@@ -510,7 +498,7 @@ impl NetCtl for DeferredNetCtl<'_> {
 
     async fn scan<F>(&self, network: Option<&[u8]>, f: F) -> Result<(), NetCtlError>
     where
-        F: FnMut(&NetworkScanInfo) -> Result<(), Error> + MaybeSend,
+        F: FnMut(&NetworkScanInfo) -> Result<(), Error>,
     {
         self.ctl.scan(network, f).await
     }
@@ -519,15 +507,10 @@ impl NetCtl for DeferredNetCtl<'_> {
         if self.live.load(Ordering::Relaxed) {
             self.ctl.connect(creds).await
         } else {
-            // Deferred: report success so provisioning can conclude over BTP,
-            // and remember the dataset for the replay once the BLE phase is over.
-            self.net_type().check_creds(creds)?;
-
-            if let WirelessCreds::Thread { dataset_tlv } = creds {
-                *self.deferred.lock().unwrap() = Some(dataset_tlv.to_vec());
-            }
-
-            Ok(())
+            // Deferred: report success so provisioning can conclude over BTP;
+            // the credentials are in the network store, whence `connect_once`
+            // replays them once the BLE phase is over.
+            Ok(creds.check_match(self.net_type())?)
         }
     }
 }
@@ -537,6 +520,8 @@ impl NetChangeNotif for DeferredNetCtl<'_> {
         self.ctl.wait_changed().await
     }
 }
+
+impl rs_matter::utils::sync::DynBase for DeferredNetCtl<'_> {}
 
 impl WirelessDiag for DeferredNetCtl<'_> {
     fn connected(&self) -> Result<bool, Error> {
@@ -577,63 +562,59 @@ const NODE_THREAD: Node<'static> = Node {
 };
 
 fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks, T>(
-    matter: &'a Matter<'a>,
     mut rand: impl Rng + Copy,
     on_off: &'a on_off::OnOffHandler<'a, OH, LH>,
-    networks: &'a mut WifiNetworks<MAX_NETWORKS>,
     wifi_diag: &'a dyn WifiDiag,
     net_ctl: T,
 ) -> impl DataModel + 'a
 where
-    T: NetCtl + NetCtlStatus + WirelessDiag + NetChangeNotif + 'a,
+    T: NetCtl + NetCtlStatus + 'a,
 {
     (
         NODE,
-        endpoints::WifiSysHandlerBuilder::new(networks, net_ctl, wifi_diag)
+        endpoints::WifiSysHandlerBuilder::new(net_ctl, wifi_diag)
             .netif_diag(&SysNetifs)
-            .build(matter, rand)
+            .build(rand)
             .chain(
                 |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
                 Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == 1 && c == groups::GroupsHandler::CLUSTER.id,
-                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter).adapt()),
+                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == 1 && c == TestOnOffDeviceLogic::CLUSTER.id,
-                Async(on_off::HandlerAdaptor(on_off)),
+                on_off::HandlerAsyncAdaptor(on_off),
             ),
     )
 }
 
 fn data_model_thread<'a, OH: OnOffHooks, LH: LevelControlHooks, T>(
-    matter: &'a Matter<'a>,
     mut rand: impl Rng + Copy,
     on_off: &'a on_off::OnOffHandler<'a, OH, LH>,
-    networks: &'a mut ThreadNetworks<MAX_NETWORKS>,
     thread_diag: &'a dyn ThreadDiag,
     net_ctl: T,
 ) -> impl DataModel + 'a
 where
-    T: NetCtl + NetCtlStatus + WirelessDiag + NetChangeNotif + 'a,
+    T: NetCtl + NetCtlStatus + 'a,
 {
     (
         NODE_THREAD,
-        endpoints::ThreadSysHandlerBuilder::new(networks, net_ctl, thread_diag)
+        endpoints::ThreadSysHandlerBuilder::new(net_ctl, thread_diag)
             .netif_diag(&SysNetifs)
-            .build(matter, rand)
+            .build(rand)
             .chain(
                 |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
                 Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == 1 && c == groups::GroupsHandler::CLUSTER.id,
-                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter).adapt()),
+                Async(groups::GroupsHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == 1 && c == TestOnOffDeviceLogic::CLUSTER.id,
-                Async(on_off::HandlerAdaptor(on_off)),
+                on_off::HandlerAsyncAdaptor(on_off),
             ),
     )
 }

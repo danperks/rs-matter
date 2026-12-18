@@ -22,13 +22,11 @@
 //! The Interaction Model engine that drives reads, writes, subscriptions and
 //! invokes against this data model lives in [`crate::im`].
 
-pub use rs_matter_dm_core::*;
+pub use types::*;
 
-/// The device types, and the test device.
-pub mod devices {
-    pub use rs_matter_dm_core::devices::*;
+pub mod clusters;
+pub mod devices;
+pub mod endpoints;
+pub mod networks;
 
-    pub use rs_matter_node_core::test_device as test;
-}
-
-pub use rs_matter_dm::{clusters, endpoints, networks};
+mod types;

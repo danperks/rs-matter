@@ -26,6 +26,9 @@ use core::num::NonZeroU8;
 use core::pin::pin;
 use std::net::UdpSocket;
 
+use embassy_futures::select::{select, select3, Either};
+use embassy_time::{Duration, Timer};
+
 use log::info;
 
 use rand_core::Rng;
@@ -38,10 +41,10 @@ use rs_matter::crypto::{
 use rs_matter::dm::clusters::app::level_control::LevelControlHooks;
 use rs_matter::dm::clusters::app::on_off::{self, test::TestOnOffDeviceLogic, OnOffHooks};
 use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
-use rs_matter::dm::clusters::net_comm::DummyNetworks;
+use rs_matter::dm::clusters::net_comm::{DummyNetworks, SharedNetworks};
 use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::dm::devices::DEV_TYPE_ON_OFF_LIGHT;
-use rs_matter::dm::networks::SysNetifs;
+use rs_matter::dm::networks::unix::UnixNetifs;
 use rs_matter::dm::{endpoints, Async, DataModel, Dataver, Endpoint, Node};
 use rs_matter::error::Error;
 use rs_matter::handover::CommissioningHandover;
@@ -50,20 +53,15 @@ use rs_matter::im::{InteractionModel, InteractionModelState};
 use rs_matter::onboard::cac::{IcacGenerator, RcacGenerator};
 use rs_matter::onboard::noc::NocGenerator;
 use rs_matter::onboard::{CommissionOptions, Commissioner};
-use rs_matter::persist::{KvBlobStoreAccess, FABRIC_KEYS_START, NETWORKS_KEY};
+use rs_matter::persist::{KvBlobStoreAccess, FABRIC_KEYS_START};
 use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
-use rs_matter::sc::ExchangeInitiator as _;
 use rs_matter::tlv::{FromTLV, TLVElement, TLVTag, ToTLV};
-use rs_matter::transport::exchange::Exchange;
-use rs_matter::transport::network::{
-    Address, MatterLocalService, NoNetwork, SocketAddr, SocketAddrV6,
-};
-use rs_matter::transport::MatterBuffers;
-use rs_matter::utils::futures::{select, select3, Coalesce, Either};
+use rs_matter::transport::exchange::{Exchange, MatterBuffers};
+use rs_matter::transport::network::{Address, NoNetwork, SocketAddr, SocketAddrV6};
 use rs_matter::utils::init::InitMaybeUninit;
+use rs_matter::utils::select::Coalesce;
 use rs_matter::utils::storage::WriteBuf;
-use rs_matter::utils::timers::{Duration, Timer};
 use rs_matter::{clusters, devices, root_endpoint, Matter};
 
 use static_cell::StaticCell;
@@ -83,7 +81,7 @@ const DEVICE_B_PORT: u16 = 5561;
 
 const IM_TIMEOUT_SECS: u64 = 10;
 
-type DeviceDmState = InteractionModelState<DEFAULT_MAX_SUBSCRIPTIONS, 0>;
+type DeviceDmState = InteractionModelState<DummyNetworks, DEFAULT_MAX_SUBSCRIPTIONS, 0>;
 
 static DEVICE_A_MATTER: StaticCell<Matter> = StaticCell::new();
 static DEVICE_A_BUFFERS: StaticCell<MatterBuffers> = StaticCell::new();
@@ -105,22 +103,21 @@ const NODE: Node<'static> = Node {
 };
 
 fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
-    matter: &'a Matter<'a>,
     mut rand: impl Rng + Copy,
     on_off: &'a on_off::OnOffHandler<'a, OH, LH>,
 ) -> impl DataModel + 'a {
     (
         NODE,
         endpoints::EthSysHandlerBuilder::new()
-            .netif_diag(&SysNetifs)
-            .build(matter, rand)
+            .netif_diag(&UnixNetifs)
+            .build(rand)
             .chain(
                 |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
                 Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
             )
             .chain(
                 |e, c| e == 1 && c == TestOnOffDeviceLogic::CLUSTER.id,
-                Async(on_off::HandlerAdaptor(on_off)),
+                on_off::HandlerAsyncAdaptor(on_off),
             ),
     )
 }
@@ -128,6 +125,7 @@ fn data_model<'a, OH: OnOffHooks, LH: LevelControlHooks>(
 /// What the controller flow needs from a device.
 struct DeviceHandles<'a, K> {
     matter: &'a Matter<'a>,
+    networks: &'a SharedNetworks<DummyNetworks>,
     kv: K,
     store: MemKvBlobStore,
 }
@@ -160,11 +158,10 @@ async fn run() -> Result<(), Error> {
         DEVICE_A_PORT,
     ));
     let buffers_a = DEVICE_A_BUFFERS.uninit().init_with(MatterBuffers::init());
-    let state_a = DEVICE_A_STATE.init(InteractionModelState::new());
+    let state_a = DEVICE_A_STATE.init(InteractionModelState::new(DummyNetworks));
     let on_off_a = on_off::OnOffHandler::new_standalone(
         Dataver::new_rand(&mut crypto.rand()?),
         1,
-        rs_matter::persist::VENDOR_KEYS_START + 0x10,
         TestOnOffDeviceLogic::new(false),
     );
     let store_a = MemKvBlobStore::default();
@@ -173,7 +170,7 @@ async fn run() -> Result<(), Error> {
         device_a,
         &crypto,
         buffers_a,
-        data_model(device_a, crypto.rand()?, &on_off_a),
+        data_model(crypto.rand()?, &on_off_a),
         &kv_a,
         state_a,
     );
@@ -189,11 +186,10 @@ async fn run() -> Result<(), Error> {
         DEVICE_B_PORT,
     ));
     let buffers_b = DEVICE_B_BUFFERS.uninit().init_with(MatterBuffers::init());
-    let state_b = DEVICE_B_STATE.init(InteractionModelState::new());
+    let state_b = DEVICE_B_STATE.init(InteractionModelState::new(DummyNetworks));
     let on_off_b = on_off::OnOffHandler::new_standalone(
         Dataver::new_rand(&mut crypto.rand()?),
         1,
-        rs_matter::persist::VENDOR_KEYS_START + 0x11,
         TestOnOffDeviceLogic::new(false),
     );
     let store_b = MemKvBlobStore::default();
@@ -202,7 +198,7 @@ async fn run() -> Result<(), Error> {
         device_b,
         &crypto,
         buffers_b,
-        data_model(device_b, crypto.rand()?, &on_off_b),
+        data_model(crypto.rand()?, &on_off_b),
         &kv_b,
         state_b,
     );
@@ -250,11 +246,13 @@ async fn run() -> Result<(), Error> {
             &crypto,
             DeviceHandles {
                 matter: device_a,
+                networks: state_a.networks(),
                 kv: &kv_a,
                 store: store_a.clone(),
             },
             DeviceHandles {
                 matter: device_b,
+                networks: state_b.networks(),
                 kv: &kv_b,
                 store: store_b.clone(),
             },
@@ -356,7 +354,6 @@ async fn run_controller_flow<C: Crypto, K: KvBlobStoreAccess>(
             &opts,
             DEVICE_NODE_ID,
             VALID_FOREVER,
-            &(),
         )
         .await?;
 
@@ -386,13 +383,13 @@ async fn run_controller_flow<C: Crypto, K: KvBlobStoreAccess>(
     // Nothing to export without a pending AddNOC
     assert!(device_b
         .matter
-        .suspend_commissioning(DummyNetworks, NETWORKS_KEY, &device_b.kv, serialize)
+        .suspend_commissioning(device_b.networks, &device_b.kv, serialize)
         .is_err());
 
     // A failing closure leaves A untouched
     assert!(device_a
         .matter
-        .suspend_commissioning(DummyNetworks, NETWORKS_KEY, &device_a.kv, |_| Err::<(), _>(
+        .suspend_commissioning(device_a.networks, &device_a.kv, |_| Err::<(), _>(
             rs_matter::error::ErrorCode::Invalid.into()
         ))
         .is_err());
@@ -401,12 +398,10 @@ async fn run_controller_flow<C: Crypto, K: KvBlobStoreAccess>(
         "A should still hold the fabric"
     );
 
-    let envelope = device_a.matter.suspend_commissioning(
-        DummyNetworks,
-        NETWORKS_KEY,
-        &device_a.kv,
-        serialize,
-    )?;
+    let envelope =
+        device_a
+            .matter
+            .suspend_commissioning(device_a.networks, &device_a.kv, serialize)?;
 
     assert!(
         !device_a.matter.has_fabrics(),
@@ -431,30 +426,19 @@ async fn run_controller_flow<C: Crypto, K: KvBlobStoreAccess>(
         "just the AddNOC admin entry"
     );
 
-    let fab_idx = device_b.matter.resume_commissioning(
-        crypto,
-        DummyNetworks,
-        NETWORKS_KEY,
-        &device_b.kv,
-        &handover,
-    )?;
+    let fab_idx =
+        device_b
+            .matter
+            .resume_commissioning(crypto, device_b.networks, &device_b.kv, &handover)?;
 
     assert!(
         device_b.matter.has_fabrics(),
         "B should hold the resumed fabric"
     );
-
-    let mut advertised = false;
-    device_b.matter.mdns_services(|service| {
-        advertised |= matches!(service, MatterLocalService::Commissioned { .. });
-
-        Ok(())
-    })?;
-    assert!(advertised, "B should advertise the resumed fabric");
     assert!(
         device_b
             .matter
-            .resume_commissioning(crypto, DummyNetworks, NETWORKS_KEY, &device_b.kv, &handover)
+            .resume_commissioning(crypto, device_b.networks, &device_b.kv, &handover)
             .is_err(),
         "a second resume while the fail-safe is armed must fail"
     );
@@ -471,12 +455,7 @@ async fn run_controller_flow<C: Crypto, K: KvBlobStoreAccess>(
     let mdns_table = [(result.device_node_id, sock_of(DEVICE_B_PORT))];
     let mdns = stub_mdns_resolver_txt(matter, &mdns_table, "");
 
-    match select(
-        pin!(commissioner.complete_via_case(&result, &())),
-        pin!(mdns),
-    )
-    .await
-    {
+    match select(pin!(commissioner.complete_via_case(&result)), pin!(mdns)).await {
         Either::First(r) => r?,
         Either::Second(_) => unreachable!("the stub resolver never returns"),
     }

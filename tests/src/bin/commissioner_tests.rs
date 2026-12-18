@@ -45,6 +45,9 @@ use core::pin::pin;
 use std::net::{SocketAddr, UdpSocket};
 use std::process::ExitCode;
 
+use embassy_futures::select::{select, Either};
+use embassy_time::{Duration, Timer};
+
 use log::{error, info};
 
 use rs_matter::cert::gen::VALID_FOREVER;
@@ -58,9 +61,7 @@ use rs_matter::onboard::cac::{IcacGenerator, RcacGenerator};
 use rs_matter::onboard::noc::NocGenerator;
 use rs_matter::onboard::{CommissionOptions, Commissioner};
 use rs_matter::transport::network::{Address, NoNetwork};
-use rs_matter::utils::futures::{select, Either};
 use rs_matter::utils::init::InitMaybeUninit;
-use rs_matter::utils::timers::{Duration, Timer};
 use rs_matter::Matter;
 
 use static_cell::StaticCell;
@@ -279,7 +280,6 @@ async fn run_commission<C: Crypto>(
             &opts,
             DEVICE_NODE_ID,
             VALID_FOREVER,
-            &(),
         ));
         let mut timeout = pin!(Timer::after(Duration::from_secs(COMMISSION_TIMEOUT_SECS)));
         match select(&mut commission_fut, &mut timeout).await {
@@ -307,7 +307,7 @@ async fn run_commission<C: Crypto>(
 
         let mdns_table = [(DEVICE_NODE_ID, peer_sock)];
         let mdns = pin!(stub_mdns_resolver(matter, &mdns_table));
-        let case = pin!(commissioner.complete_via_case(&phase1, &()));
+        let case = pin!(commissioner.complete_via_case(&phase1));
         let mut case_fut = pin!(select(case, mdns));
         let mut timeout = pin!(Timer::after(Duration::from_secs(COMMISSION_TIMEOUT_SECS)));
         match select(&mut case_fut, &mut timeout).await {
