@@ -839,6 +839,17 @@ impl Transport {
         let mut saw_busy = false;
         let mut busy_delay_ms = 0u16;
 
+        // Minimum idle MRP interval for CASE Sigma1 so sleepy Thread devices
+        // get a ~30s+ retransmission window (matching connectedhomeip) even if
+        // mDNS advertised a short SII or omitted it.
+        const CASE_MIN_IDLE_INTERVAL_MS: u32 = 2500;
+        let case_plaintext_params = SessionParameters {
+            sii: Some(resolved.sii.unwrap_or(5000).max(CASE_MIN_IDLE_INTERVAL_MS)),
+            sai: resolved.sai,
+            sat: resolved.sat,
+            ..Default::default()
+        };
+
         for addr in resolved.addrs.iter().copied() {
             let peer = match transport {
                 TransportPreference::Mrp => Address::Udp(addr),
@@ -847,6 +858,13 @@ impl Transport {
 
             match self.initiate_plaintext(matter, &crypto, peer).await {
                 Ok(exchange) => {
+                    let _ = exchange.with_state(|state| {
+                        exchange
+                            .id()
+                            .session(&mut state.sessions)
+                            .set_peer_session_params(&case_plaintext_params);
+                        Ok(())
+                    });
                     match CaseInitiator::perform(exchange, &crypto, fabric_idx, peer_node_id).await
                     {
                         Ok(()) => {

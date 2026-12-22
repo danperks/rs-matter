@@ -258,9 +258,8 @@ impl ReliableMessage {
         tx_plain: &PlainHdr,
         tx_proto: &mut ProtoHdr,
         session_active_interval_ms: Option<u32>,
-        // TODO: Need to make use of it in future,
-        // once we detect idle vs active devices
-        _session_idle_interval_ms: Option<u32>,
+        session_idle_interval_ms: Option<u32>,
+        peer_is_active: bool,
     ) -> Result<(), Error> {
         // Check if any acknowledgements are pending for this exchange,
         if let Some(ack) = &mut self.ack {
@@ -287,7 +286,12 @@ impl ReliableMessage {
                     Err(ErrorCode::TxTimeout)?;
                 }
             } else {
-                self.retrans = Some(RetransEntry::new(session_active_interval_ms, tx_plain.ctr));
+                let base_interval_ms = if peer_is_active {
+                    session_active_interval_ms
+                } else {
+                    session_idle_interval_ms.or(Some(MRP_DEFAULT_IDLE_INTERVAL_MS))
+                };
+                self.retrans = Some(RetransEntry::new(base_interval_ms, tx_plain.ctr));
             }
         }
 

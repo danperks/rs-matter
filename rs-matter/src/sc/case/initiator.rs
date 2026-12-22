@@ -21,6 +21,7 @@
 //! Establishment) protocol, used by controllers to establish secure sessions with Matter devices.
 
 use core::mem::MaybeUninit;
+use crate::tlv::ToTLV;
 use core::num::NonZeroU8;
 
 use crate::alloc;
@@ -65,6 +66,8 @@ struct Sigma2Resp<'a> {
     responder_eph_pub_key: OctetStr<'a>,
     /// The encrypted TBE2 payload
     encrypted2: OctetStr<'a>,
+    /// Optional responder MRP session parameters (tag 5)
+    responder_session_params: Option<crate::sc::SessionParameters>,
 }
 
 /// Decrypted TBE data from Sigma2
@@ -232,12 +235,25 @@ impl<'a, C: Crypto + 'a> CaseInitiator<'a, C> {
         // Step 3: Build and send Sigma1
         let mut tt_updated = false;
         exchange
-            .send_with(|_, tw| {
+            .send_with(|exchange_ref, tw| {
                 tw.start_struct(&TLVTag::Anonymous)?;
                 tw.str(&TLVTag::Context(1), random.access())?;
                 tw.u16(&TLVTag::Context(2), local_sessid)?;
                 tw.str(&TLVTag::Context(3), dest_id.access())?;
                 tw.str(&TLVTag::Context(4), initiator.casep.our_pub_key().access())?;
+
+                // Initiator session parameters (tag 5): advertise our MRP
+                // timings so responders compute accurate Sigma2 timeouts rather
+                // than falling back to a 5s sleepy default.
+                let dev_det = exchange_ref.matter().dev_det();
+                let initiator_session_params = crate::sc::SessionParameters {
+                    sii: dev_det.sii.or(Some(500)),
+                    sai: dev_det.sai.or(Some(300)),
+                    sat: Some(4000),
+                    max_paths_per_invoke: Some(dev_det.max_paths_per_invoke),
+                    ..Default::default()
+                };
+                initiator_session_params.to_tlv(&TLVTag::Context(5), &mut *tw)?;
 
                 // Sigma1 with Resumption: attach the cached `resumptionID`
                 // (tag 6) and the freshly-computed `Resume1MIC` (tag 7).
@@ -330,11 +346,12 @@ impl<'a, C: Crypto + 'a> CaseInitiator<'a, C> {
         // spec-mandated in full CASE) is only consumed to seed the resumption
         // cache, so it is unused when `case-resumption` is off.
         #[cfg_attr(not(feature = "case-resumption"), allow(unused_variables))]
-        let (peer_catids, peer_resumption_id) = {
+        let (peer_catids, peer_resumption_id, responder_session_params) = {
             let rx = exchange.rx()?;
             let raw_sigma2_payload = rx.payload();
 
             let sigma2 = Sigma2Resp::from_tlv(&get_root_node_struct(raw_sigma2_payload)?)?;
+            let responder_params = sigma2.responder_session_params.clone();
 
             let result = exchange.with_state(|state| {
                 // Copy encrypted2 to a mutable stack buffer for in-place decryption
@@ -441,7 +458,7 @@ impl<'a, C: Crypto + 'a> CaseInitiator<'a, C> {
                     .access_mut()
                     .copy_from_slice(decrypted_data.resumption_id.0);
 
-                Ok((peer_catids, resumption_id))
+                Ok((peer_catids, resumption_id, responder_params))
             });
 
             if result.is_err() {
@@ -450,6 +467,17 @@ impl<'a, C: Crypto + 'a> CaseInitiator<'a, C> {
 
             result
         }?;
+
+        if let Some(ref params) = responder_session_params {
+            exchange.with_state(|state| {
+                exchange
+                    .id()
+                    .session(&mut state.sessions)
+                    .set_peer_session_params(params);
+                Ok::<_, Error>(())
+            })?;
+            session.set_peer_session_params(params)?;
+        }
 
         // Step 6: Compute Sigma3 signature (needs fabric borrow, must drop before await)
         let mut signature = MaybeUninit::<CanonPkcSignature>::uninit();

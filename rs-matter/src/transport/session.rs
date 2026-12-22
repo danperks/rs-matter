@@ -144,6 +144,10 @@ pub struct Session {
     mode: SessionMode,
     pub(crate) exchanges: Vec<Option<ExchangeState>, MAX_EXCHANGES>,
     last_use: Instant,
+    /// Timestamp of the last non-duplicate packet received from the peer.
+    /// None until the peer has sent us a packet, so the first outbound message
+    /// on a fresh session (e.g. CASE Sigma1) treats the peer as idle.
+    last_rx: Option<Instant>,
     /// Peer's effective `MRP_SESSION_ACTIVE_INTERVAL` (ms) — drives our
     /// MRP retransmission base interval when transmitting to this peer.
     peer_active_interval_ms: u32,
@@ -192,6 +196,7 @@ impl Session {
             mode: SessionMode::PlainText,
             exchanges: Vec::new(),
             last_use: Instant::now(),
+            last_rx: None,
             peer_active_interval_ms,
             peer_idle_interval_ms,
             peer_active_threshold_ms,
@@ -227,6 +232,7 @@ impl Session {
             mode: SessionMode::PlainText,
             exchanges <- Vec::init(),
             last_use: Instant::now(),
+            last_rx: None,
             peer_active_interval_ms,
             peer_idle_interval_ms,
             peer_active_threshold_ms,
@@ -295,6 +301,12 @@ impl Session {
 
     pub fn get_peer_active_threshold_ms(&self) -> u16 {
         self.peer_active_threshold_ms
+    }
+
+    pub(crate) fn is_peer_active(&self) -> bool {
+        self.last_rx.is_some_and(|t| {
+            t.elapsed() < embassy_time::Duration::from_millis(self.peer_active_threshold_ms as u64)
+        })
     }
 
     /// Record the peer's `session_parameters` (any combination of `sai` /
@@ -520,6 +532,8 @@ impl Session {
             Err(ErrorCode::Duplicate)?;
         }
 
+        self.last_rx = Some(Instant::now());
+
         let exch_index = self.get_exch_for_rx(&rx_header.proto);
         if let Some(exch_index) = exch_index {
             let exch = unwrap!(self.exchanges[exch_index].as_mut());
@@ -679,6 +693,7 @@ impl Session {
         }
 
         if let Some(exchange_index) = exch_index {
+            let peer_is_active = self.is_peer_active();
             let exchange = unwrap!(self.exchanges[exchange_index].as_mut());
 
             let result = exchange.pre_send(
@@ -686,6 +701,7 @@ impl Session {
                 &mut tx_header.proto,
                 session_active_interval_ms,
                 session_idle_interval_ms,
+                peer_is_active,
             );
 
             if matches!(

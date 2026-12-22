@@ -483,6 +483,7 @@ impl ExchangeState {
         tx_proto: &mut ProtoHdr,
         session_active_interval_ms: Option<u32>,
         session_idle_interval_ms: Option<u32>,
+        peer_is_active: bool,
     ) -> Result<(), Error> {
         if matches!(self.role, Role::Initiator(_)) {
             tx_proto.set_initiator();
@@ -497,6 +498,7 @@ impl ExchangeState {
             tx_proto,
             session_active_interval_ms,
             session_idle_interval_ms,
+            peer_is_active,
         )
     }
 
